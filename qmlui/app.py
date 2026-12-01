@@ -303,7 +303,6 @@ def _run_selftest(app, engine, backend, theme, log) -> int:
     открывается меню настроек и переключается тема. Возвращает код выхода.
     """
     import math
-    import time
 
     from PySide6.QtCore import QObject, Qt, QTimer
     from PySide6.QtTest import QTest
