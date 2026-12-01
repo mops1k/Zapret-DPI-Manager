@@ -1,0 +1,21 @@
+# Быстрые цели первой фазы автоподбора.
+#
+# Формат тот же, что у test_targets.txt: Имя = "URL" или "PING:хост".
+# Набор намеренно короткий: одна-две цели на сервис, чтобы отсеять заведомо
+# нерабочие стратегии за секунды, а полный список проверить только у финалистов.
+# Тело ответа читается полностью (core/test_probe.py): обрыв на данных — провал.
+
+### YouTube
+YouTubeWeb              = "https://www.youtube.com"
+YouTubeImage            = "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg"
+YouTube_API             = "https://www.googleapis.com/youtube/v3/videos?id=dQw4w9WgXcQ&key=test"
+YouTubeVideoRedirect    = "https://redirector.googlevideo.com/generate_204"
+
+### Discord
+DiscordMain             = "https://discord.com"
+DiscordGateway          = "https://discord.com/api/v9/gateway"
+DiscordCDN              = "https://cdn.discordapp.com/embed/avatars/0.png"
+
+### Telegram
+TelegramWeb             = "https://web.telegram.org"
+TelegramAPI             = "https://api.telegram.org"

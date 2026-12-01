@@ -476,13 +476,21 @@ def run_connection_checks(cancel, emit) -> dict:
 
 
 def _pick_best_strategy(results: list[dict], mode: str) -> str:
-    """Выбирает лучшую стратегию по результатам автоподбора."""
+    """Выбирает лучшую стратегию по результатам автоподбора.
+
+    Порядок — единый с отчётом (core.strategy_tester.strategy_rank_key):
+    полный прогон → доступность (сколько целей открылось) → YouTube/Discord/
+    Telegram → меньшая латентность → доля.
+    """
+    from core.strategy_tester import strategy_rank_key
+
     def score(item: dict) -> tuple:
-        passed = sum(1 for key in ("youtube_passed", "discord_passed", "telegram_passed")
-                     if item.get(key) is True)
-        rate = float(item.get("success_rate") or 0)
-        failures = 1 if item.get("critical_fail") else 0
-        return (passed, -failures, rate)
+        # Порядок важен: сначала полный прогон, затем число рабочих сервисов,
+        # затем сколько целей реально прошло (это и есть «лучшая» в отчёте),
+        # и только в конце латентность как тай-брейкер. Раньше латентность
+        # решала среди стратегий с одинаковым набором сервисов и предлагала
+        # не ту стратегию, что стоит первой в отчёте.
+        return strategy_rank_key(item)
 
     if not results:
         return ""
@@ -1005,6 +1013,7 @@ def _report_verdict(row: dict, mode: str) -> tuple[str, str]:
 
 def list_reports() -> list[dict]:
     """Отчёты автоподбора из utils/reports (*.json), свежие сверху."""
+    from core.strategy_tester import strategy_rank_key
     items: list[dict] = []
     if not REPORTS_DIR.is_dir():
         return items
@@ -1024,7 +1033,9 @@ def list_reports() -> list[dict]:
             "generated_at": str(payload.get("generated_at") or ""),
             "mode": str(payload.get("mode") or "standard"),
             "strategies": len(results),
-            "best": (results[0].get("name") if results else ""),
+            "best": (
+                max(results, key=strategy_rank_key).get("name") if results else ""
+            ),
         })
     return items
 
@@ -1032,6 +1043,7 @@ def list_reports() -> list[dict]:
 def read_report(path: str) -> dict:
     """Данные одного отчёта для таблицы."""
     import json
+    from core.strategy_tester import strategy_rank_key
 
     file_path = Path(path)
     if not file_path.is_file():
@@ -1047,6 +1059,9 @@ def read_report(path: str) -> dict:
         rows.append({
             "name": item.get("name") or "—",
             "successRate": float(item.get("success_rate") or 0),
+            "phase": str(item.get("phase") or "full"),
+            "avgMs": int(item.get("avg_ms") or 0),
+            "videoLoaded": bool(item.get("video_loaded")),
             "successful": int(item.get("successful") or 0),
             "failed": int(item.get("failed") or 0),
             "blocked": int(item.get("blocked") or 0),
@@ -1063,7 +1078,19 @@ def read_report(path: str) -> dict:
                 "blocked": bool(target.get("blocked")),
             } for target in (item.get("targets") or [])],
         })
-    rows.sort(key=lambda item: item["successRate"], reverse=True)
+    def row_key(row: dict) -> tuple:
+        return strategy_rank_key({
+            "phase": row["phase"],
+            "successful": row["successful"],
+            "total": row["total"],
+            "youtube_passed": row["youtube"],
+            "discord_passed": row["discord"],
+            "telegram_passed": row["telegram"],
+            "avg_ms": row["avgMs"],
+            "success_rate": row["successRate"],
+        })
+
+    rows.sort(key=row_key, reverse=True)
     return {
         "path": str(file_path),
         "generatedAt": str(payload.get("generated_at") or ""),
@@ -1601,6 +1628,7 @@ class Backend(QObject):
     checkStateChanged = Signal()
     testerLogChanged = Signal()
     testerStateChanged = Signal()
+    testerProgressChanged = Signal()
     warpJournalChanged = Signal()
     warpTraceChanged = Signal()
     tgwsChanged = Signal()
@@ -1708,6 +1736,7 @@ class Backend(QObject):
         self._check_cancel = threading.Event()
         self._tester_log: list[dict] = []
         self._tester_running = False
+        self._tester_progress: dict = {"phase": "", "current": 0, "total": 0, "label": ""}
         self._tester_best = ""
         self._tester_report = ""
         self._tester_summary = ""
@@ -2616,6 +2645,11 @@ class Backend(QObject):
     def testerLog(self) -> list[dict]:
         return self._tester_log
 
+    @Property("QVariantMap", notify=testerProgressChanged)
+    def testerProgress(self) -> dict:
+        """Фаза и номер текущей стратегии для прогресс-бара на экране автоподбора."""
+        return self._tester_progress
+
     @Property(bool, notify=testerStateChanged)
     def testerRunning(self) -> bool:
         return self._tester_running
@@ -2649,6 +2683,8 @@ class Backend(QObject):
         self._tester_best = ""
         self._tester_report = ""
         self._tester_summary = ""
+        self._tester_progress = {"phase": "Подготовка", "current": 0, "total": 0, "label": ""}
+        self.testerProgressChanged.emit()
         self._tester_running = True
         self.testerStateChanged.emit()
         self.testerLogChanged.emit()
@@ -2707,6 +2743,13 @@ class Backend(QObject):
 
     def _apply_tester_finished(self, payload) -> None:
         data = dict(payload)
+        self._tester_progress = {
+            "phase": "Готово",
+            "current": int(self._tester_progress.get("total", 0) or 0),
+            "total": int(self._tester_progress.get("total", 0) or 0),
+            "label": "",
+        }
+        self.testerProgressChanged.emit()
         self._tester_running = False
         self._tester_best = str(data.get("best") or "")
         self._tester_report = str(data.get("report") or "")
@@ -2745,10 +2788,20 @@ class Backend(QObject):
             self._tester_obj = tester
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            def _on_progress(phase, current, total, label) -> None:
+                self._tester_progress = {
+                    "phase": str(phase),
+                    "current": int(current),
+                    "total": int(total),
+                    "label": str(label),
+                }
+                self.testerProgressChanged.emit()
+
             sys.stdout = _Redirect(self._testerLineReady.emit)
             results = loop.run_until_complete(
                 tester.run_full_test(mode, strategies or None,
-                                     stop_callback=lambda: self._tester_stop.is_set()))
+                                     stop_callback=lambda: self._tester_stop.is_set(),
+                                     progress_callback=_on_progress))
             sys.stdout = old_stdout
             if results:
                 best = _pick_best_strategy(results, mode)

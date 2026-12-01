@@ -23,7 +23,7 @@ TelegramCDN             = "https://cdn.telesco.pe"
 TelegramDC              = "PING:149.154.167.220"
 
 ### Rutracker
-Rutracker             = "http://rutracker.org"
+Rutracker             = "https://rutracker.org/forum/index.php"
 
 ### CSS Loader
 CSS_Loader              = "https://deckthemes.com"

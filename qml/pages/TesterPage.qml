@@ -3,20 +3,67 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import "../components"
 
-// Автоподбор стратегий: перебор стратегий с проверкой сервисов и отчётом.
+// Автоподбор стратегий: выбор стратегий в модальном окне (три колонки),
+// запуск и прогресс по фазам без лог-бокса.
 Item {
     id: page
 
     signal back()
     signal openReport()
 
-    readonly property var lines: Backend.testerLog
-    readonly property bool running: Backend.testerRunning
     readonly property var allStrategies: Backend.strategies
+    readonly property bool running: Backend.testerRunning
+    readonly property var progress: Backend.testerProgress
+    //: Порядок как в простом выборе стратегий: заполнение по столбцам
+    //: (1,2,3… вниз в первой колонке, затем вторая), а не по строкам.
+    readonly property int columns: 3
+    readonly property int perColumn: allStrategies.length === 0 ? 0
+        : Math.ceil(allStrategies.length / columns)
+    readonly property var orderedStrategies: {
+        const source = page.allStrategies
+        const cols = page.columns
+        const perCol = page.perColumn
+        if (perCol <= 0) {
+            return source
+        }
+        const ordered = []
+        for (let slot = 0; slot < source.length; slot++) {
+            const row = Math.floor(slot / cols)
+            const col = slot % cols
+            const index = col * perCol + row
+            if (index < source.length) {
+                ordered.push(source[index])
+            }
+        }
+        return ordered
+    }
+    readonly property int selectedCount: {
+        let count = 0
+        for (const name in page.selected) {
+            if (page.selected[name]) {
+                count += 1
+            }
+        }
+        return count
+    }
+    readonly property real progressValue: {
+        if (page.progress.total > 0 && page.running) {
+            return page.progress.current / page.progress.total
+        }
+        return page.progress.phase === "Готово" ? 1.0 : 0.0
+    }
 
     property var selected: ({})
     property string mode: "standard"
-    property bool loaded: false
+    property bool logOpen: false
+
+    function selectAll(value) {
+        const next = {}
+        for (let i = 0; i < page.allStrategies.length; i++) {
+            next[page.allStrategies[i].name] = value
+        }
+        page.selected = next
+    }
 
     function kindColor(kind) {
         switch (kind) {
@@ -28,13 +75,10 @@ Item {
         }
     }
 
-    function selectAll(value) {
-        const next = {}
-        for (let i = 0; i < page.allStrategies.length; i++) {
-            next[page.allStrategies[i].name] = value
-        }
+    function toggle(name) {
+        const next = Object.assign({}, page.selected)
+        next[name] = !next[name]
         page.selected = next
-        page.loaded = true
     }
 
     function start() {
@@ -44,7 +88,25 @@ Item {
                 names.push(name)
             }
         }
+        if (names.length === 0) {
+            return
+        }
         Backend.startStrategyTest(page.mode, names)
+    }
+
+    function statusText() {
+        if (page.running) {
+            const p = page.progress
+            if (p.total > 0) {
+                return p.phase + " · стратегия " + p.current + " из " + p.total
+                    + (p.label ? " · " + p.label : "")
+            }
+            return (p.phase || "Подготовка") + "…"
+        }
+        if (page.progress.phase === "Готово" && Backend.testerSummary.length > 0) {
+            return Backend.testerSummary
+        }
+        return "Выберите стратегии и запустите перебор"
     }
 
     Keys.onEscapePressed: page.back()
@@ -159,6 +221,7 @@ Item {
                 id: startButton
                 text: page.running ? "Остановить тест" : "Запустить тест"
                 variant: "filled"
+                enabled: page.running || page.selectedCount > 0
                 iconSource: page.running ? "../icons/close.svg" : "../icons/play.svg"
                 onClicked: page.running ? Backend.stopStrategyTest() : page.start()
                 KeyNavigation.right: applyButton
@@ -181,85 +244,85 @@ Item {
                 onClicked: Backend.applyBestStrategy(Backend.testerBest)
                 KeyNavigation.left: startButton
             }
-
-            Text {
-                Layout.fillWidth: true
-                text: Backend.testerSummary.length > 0 ? Backend.testerSummary
-                    : "Выберите стратегии и запустите перебор"
-                color: Theme.colors.on_surface_variant
-                font.pixelSize: Theme.typeSize("body_medium")
-                elide: Text.ElideRight
-            }
         }
 
-        // Список стратегий для теста.
+        // Выбор стратегий: отдельное модальное окно, три колонки.
         RowLayout {
             Layout.fillWidth: true
             spacing: Theme.spaces.sm
 
             MButton {
-                text: "Выбрать все"
-                variant: "text"
+                id: pickButton
+                text: "Выбрать стратегии…"
+                variant: "outlined"
                 enabled: !page.running
-                onClicked: page.selectAll(true)
-            }
-
-            MButton {
-                text: "Снять все"
-                variant: "text"
-                enabled: !page.running
-                onClicked: page.selectAll(false)
+                onClicked: picker.open()
             }
 
             Text {
                 Layout.fillWidth: true
-                text: "Стратегий для теста: " + Object.keys(page.selected).filter(function (k) {
-                    return page.selected[k]
-                }).length
+                text: "Стратегий: " + page.selectedCount + " из " + page.allStrategies.length
+                    + (page.selectedCount === 0 ? " · выберите хотя бы одну" : "")
                 color: Theme.colors.on_surface_variant
                 font.pixelSize: Theme.typeSize("body_medium")
                 elide: Text.ElideRight
             }
         }
 
-        Flickable {
-            id: listFlick
+        // Прогресс: фаза и номер стратегии, без лог-бокса.
+        ColumnLayout {
             Layout.fillWidth: true
-            Layout.preferredHeight: Math.min(150, contentHeight)
-            clip: true
-            contentWidth: width
-            contentHeight: listColumn.implicitHeight
-            boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            spacing: Theme.spaces.sm
 
-            Column {
-                id: listColumn
-                width: listFlick.width
-                spacing: 2
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 10
+                radius: 5
+                color: Theme.colors.surface_container_highest
 
-                Repeater {
-                    model: page.allStrategies
+                Rectangle {
+                    width: parent.width * Math.max(0, Math.min(1, page.progressValue))
+                    height: parent.height
+                    radius: 5
+                    color: Theme.colors.primary
 
-                    delegate: MCheckBox {
-                        width: listColumn.width
-                        text: modelData.name
-                        checked: page.selected[modelData.name] === true
-                        enabled: !page.running
-                        onClicked: {
-                            const next = Object.assign({}, page.selected)
-                            next[modelData.name] = !next[modelData.name]
-                            page.selected = next
-                            page.loaded = true
-                        }
+                    Behavior on width {
+                        NumberAnimation { duration: 180 }
                     }
                 }
             }
+
+            Text {
+                id: progressLabel
+                Layout.fillWidth: true
+                text: page.statusText()
+                color: Theme.colors.on_surface
+                font.pixelSize: Theme.typeSize("body_large")
+                elide: Text.ElideRight
+            }
+
+            Text {
+                Layout.fillWidth: true
+                visible: Backend.testerBest.length > 0 && !page.running
+                text: "Лучшая стратегия: " + Backend.testerBest
+                color: Theme.colors.primary
+                font.pixelSize: Theme.typeSize("body_medium")
+                elide: Text.ElideRight
+            }
         }
 
-        // Лог теста.
+        // Лог автоподбора: снизу, раскрывается по кнопке.
+        MButton {
+            Layout.alignment: Qt.AlignLeft
+            text: (page.logOpen ? "▾  " : "▸  ") + "Лог автоподбора"
+            variant: "text"
+            onClicked: page.logOpen = !page.logOpen
+        }
+
         Rectangle {
             Layout.fillWidth: true
-            Layout.fillHeight: true
+            Layout.fillHeight: page.logOpen
+            visible: page.logOpen
             radius: Theme.radii.md
             color: Theme.colors.surface_container_low
             border.width: 1
@@ -275,16 +338,28 @@ Item {
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                onContentHeightChanged: contentY = Math.max(0, contentHeight - height)
+                // Автопрокрутка только пока пользователь внизу: если он ушёл
+                // вверх, новые строки не должны дёргать лог обратно вниз.
+                property bool follow: true
+
+                function atBottom() {
+                    return contentY + height >= contentHeight - 4
+                }
+
+                onContentYChanged: follow = atBottom()
+                onContentHeightChanged: {
+                    if (follow) {
+                        contentY = Math.max(0, contentHeight - height)
+                    }
+                }
 
                 Column {
                     id: logColumn
-
                     width: logFlick.width
                     spacing: 2
 
                     Repeater {
-                        model: page.lines
+                        model: Backend.testerLog
 
                         delegate: Text {
                             width: logColumn.width
@@ -297,13 +372,128 @@ Item {
                     }
 
                     Text {
-                        visible: page.lines.length === 0
-                        text: "Лог тестирования появится здесь. Тест перезапускает службу, "
-                            + "поэтому нужен пароль sudo."
+                        visible: Backend.testerLog.length === 0
+                        width: logColumn.width
+                        text: "Лог появится после запуска автоподбора."
                         color: Theme.colors.on_surface_variant
                         font.pixelSize: Theme.typeSize("body_medium")
-                        width: logColumn.width
                         wrapMode: Text.WordWrap
+                    }
+                }
+            }
+        }
+
+        // Пока лог свёрнут, свободную высоту забирает распорка — блоки стоят сверху.
+        Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: !page.logOpen
+            visible: !page.logOpen
+        }
+    }
+
+    // Модальное окно выбора стратегий: Choose all / конкретные / начать подбор.
+    Popup {
+        id: picker
+        parent: page
+        anchors.centerIn: parent
+        modal: true
+        focus: true
+        padding: Theme.spaces.lg
+        width: Math.min(page.width - Theme.spaces.xl * 2, 1000)
+        height: Math.min(implicitHeight, page.height - Theme.spaces.xl * 2)
+        closePolicy: Popup.CloseOnEscape
+
+        background: Rectangle {
+            color: Theme.colors.surface_container_high
+            radius: Theme.radii.lg
+            border.width: 1
+            border.color: Theme.colors.outline_variant
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.spaces.md
+
+            Text {
+                text: "Стратегии для автоподбора"
+                color: Theme.colors.on_surface
+                font.pixelSize: Theme.typeSize("title_medium")
+                font.weight: Font.Medium
+                Layout.fillWidth: true
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Theme.spaces.sm
+
+                MButton {
+                    text: "Выбрать все"
+                    variant: "text"
+                    onClicked: page.selectAll(true)
+                }
+
+                MButton {
+                    text: "Снять все"
+                    variant: "text"
+                    onClicked: page.selectAll(false)
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    text: "Выбрано: " + page.selectedCount + " из " + page.allStrategies.length
+                    color: Theme.colors.on_surface_variant
+                    font.pixelSize: Theme.typeSize("body_medium")
+                    horizontalAlignment: Text.AlignRight
+                    elide: Text.ElideRight
+                }
+            }
+
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(strategyGrid.implicitHeight + Theme.spaces.sm, 420)
+                clip: true
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                Grid {
+                    id: strategyGrid
+                    width: picker.availableWidth
+                    columns: page.columns
+                    spacing: Theme.spaces.xs
+
+                    Repeater {
+                        model: page.orderedStrategies
+
+                        delegate: MCheckBox {
+                            width: (strategyGrid.width
+                                - strategyGrid.spacing * (strategyGrid.columns - 1))
+                                / strategyGrid.columns
+                            text: modelData.name
+                            checked: page.selected[modelData.name] === true
+                            onClicked: page.toggle(modelData.name)
+                        }
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Theme.spaces.sm
+
+                Item { Layout.fillWidth: true }
+
+                MButton {
+                    text: "Отмена"
+                    variant: "text"
+                    onClicked: picker.close()
+                }
+
+                MButton {
+                    text: "Начать подбор"
+                    variant: "filled"
+                    enabled: page.selectedCount > 0
+                    iconSource: "../icons/play.svg"
+                    onClicked: {
+                        picker.close()
+                        page.start()
                     }
                 }
             }

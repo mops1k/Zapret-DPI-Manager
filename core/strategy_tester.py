@@ -12,6 +12,7 @@ import os
 import shlex
 from core.strategy_data import natural_sort_key
 from core.sudo_helper import run_sudo
+from core import test_probe
 
 # Коды, означающие, что сервер ответил (403/404/405 сюда не входят: они не
 # доказывают доступность ресурса).
@@ -24,17 +25,50 @@ DEFAULT_SUCCESS_CODES = {"200", "204", "301", "302", "303", "304", "307", "308"}
 # Decky_loader_official не поддерживает HEAD (405), GET отдаёт 200.
 EXPECTED_HTTP_CODES = {
     "generate_204": {"204"},
-    "YouTube_API": {"404"},
+    # 400 от googleapis — тоже ответ сервера (неверный тестовый ключ),
+    # то есть запрос дошёл; 404 сохранён для совместимости.
+    "YouTube_API": {"400", "404"},
     "DiscordUpdates": {"404"},
     "YouTubeVideoRedirect": {"204"},
     "GoogleGstatic": {"204"},
     "Decky_loader_official": {"405"},
 }
 
+def strategy_rank_key(item: dict) -> tuple:
+    """Единый порядок «от лучшей к худшей» для отчёта и выбора в интерфейсе.
+
+    Критерии (по указанию пользователя): (1) полнота прогона, (2) доступность —
+    сколько целей реально открылось, (3) приоритетные сервисы YouTube/Discord/
+    Telegram, (4) среди равных — меньшая латентность, (5) доля, (6) всего целей.
+    """
+    successful = int(item.get("successful", 0) or 0)
+    total = int(item.get("total", 0) or item.get("total_targets", 0) or 0)
+    passed = sum(
+        1
+        for key in ("youtube_passed", "discord_passed", "telegram_passed")
+        if item.get(key) is True
+    )
+    latency = int(item.get("avg_ms", 0) or 0)
+    latency_key = latency if latency > 0 else 10 ** 9
+    rate = float(item.get("success_rate", 0) or 0)
+    return (
+        1 if item.get("phase") == "full" else 0,
+        successful,
+        passed,
+        -latency_key,
+        round(rate, 1),
+        total,
+    )
+
+
 class StrategyTester:
     """
     Класс для автоматического тестирования различных стратегий обхода блокировок
     """
+
+    #: Пауза после подтверждённого перезапуска nfqws: правилам NFQUEUE нужно
+    #: встать до первых пакетов теста (раньше здесь стояли 5 секунд).
+    NFQWS_SETTLE_SECONDS = 1.5
 
     def __init__(self, project_root: str, sudo_password: Optional[str] = None):
         self.project_root = Path(project_root)
@@ -54,92 +88,25 @@ class StrategyTester:
 
         # Результаты тестирования
         self.results = []
+        #: Проверять видеопоток у финалистов (не влияет на pass/fail).
+        self.video_probe = True
 
-    async def _smart_curl_check(
-        self,
-        url: str,
-        method: str = "HEAD",
-        extra_args: Optional[List[str]] = None,
-        expected_codes: Optional[set] = None,
-    ) -> Dict[str, any]:
-        """
-        Универсальная "умная" проверка URL, совместимая с zapret на Steam Deck.
-        Возвращает словарь с результатами.
-        """
-        # Базовые аргументы curl, как в предложенном решении
-        base_args = [
-            "curl",
-            "-s",                # Тихий режим
-            "-o", "/dev/null",   # Не выводить тело
-            "-I" if method.upper() == "HEAD" else "",  # Только заголовки для HEAD
-            "-L",                # Следовать редиректам
-            "-k",                # Игнорировать проблемы с SSL
-            "-4",                # ПРИНУДИТЕЛЬНО IPv4 (ключевой момент!)
-            "--connect-timeout", "1",
-            "--max-time", "3",
-            "--user-agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        ]
-        # Аргументы протокола (HTTP/1.1, TLS1.2, TLS1.3) больше не теряются.
-        if extra_args:
-            base_args.extend(extra_args)
-        base_args.extend(["-w", "%{http_code}::%{time_total}::%{num_redirects}", url])
-        # Убираем возможные пустые строки из списка
-        cmd = [arg for arg in base_args if arg]
-
-        result = {
-            "success": False,
-            "blocked": False,
-            "http_code": 0,
-            "time_taken": "0",
-            "details": "",
-            "raw_output": ""
+    @staticmethod
+    def _probe_to_result(probe, protocol: str = "") -> Dict:
+        """Переводит ProbeResult в словарь, совместимый с прежними полями."""
+        return {
+            "success": probe.success,
+            "blocked": probe.reason in (test_probe.REASON_RESET, test_probe.REASON_TLS),
+            "http_code": probe.http_code,
+            "time_taken": f"{probe.total_ms / 1000:.2f}" if probe.total_ms else "0",
+            "ttfb_ms": probe.ttfb_ms,
+            "total_ms": probe.total_ms,
+            "size": probe.size,
+            "reason": probe.reason,
+            "details": probe.detail,
+            "raw_output": probe.stderr,
+            "protocol": protocol or ("HTTP" if probe.method == "GET" else probe.method),
         }
-
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await process.communicate()
-
-            output = stdout.decode('utf-8', errors='ignore').strip()
-            error_output = stderr.decode('utf-8', errors='ignore').lower()
-            result["raw_output"] = output
-
-            if process.returncode == 0 and '::' in output:
-                parts = output.split('::')
-                http_code, time_taken = parts[0], parts[1]
-                result["http_code"] = int(http_code) if http_code.isdigit() else 0
-                result["time_taken"] = time_taken
-
-                # ЛОГИКА УСПЕХА: 403/404/405 не доказывают доступность ресурса,
-                # кроме целей с ожидаемым кодом (например, YouTube_API → 404).
-                success_codes = expected_codes or DEFAULT_SUCCESS_CODES
-                if http_code in success_codes:
-                    result["success"] = True
-                    result["details"] = f"HTTP: код {http_code}, время {time_taken}с"
-                else:
-                    result["details"] = f"HTTP: код {http_code}"
-
-            # ЛОГИКА ОПРЕДЕЛЕНИЯ БЛОКИРОВКИ
-            elif 'ssl' in error_output or 'certificate' in error_output:
-                result["blocked"] = True
-                result["details"] = "SSL блокировка"
-            elif 'reset' in error_output or 'rst' in error_output:
-                result["blocked"] = True
-                result["details"] = "Сброс соединения (Connection Reset)"
-            elif 'could not resolve' in error_output:
-                result["details"] = "DNS ошибка"
-            elif 'timed out' in error_output:
-                result["details"] = "Таймаут"
-            else:
-                result["details"] = f"Ошибка curl: {process.returncode}"
-
-        except Exception as e:
-            result["details"] = f"Исключение: {str(e)}"
-
-        return result
 
     def stop_testing(self):
         """
@@ -346,54 +313,45 @@ class StrategyTester:
         return sorted_targets
 
     async def _rutracker_test(self, target: Dict, result: Dict) -> Dict:
-        """Специальный тест для Rutracker с проверкой заголовка Connection и 3 попытками"""
-        test_url = target["url"]
+        """Проверка Rutracker как в браузере: https-страница с телом.
 
-        # 1. Используем новую "умную" проверку как основу
-        curl_result = await self._smart_curl_check(test_url, method="HEAD")
-
-        # 2. Получаем ЗАГОЛОВКИ для анализа Connection
-        headers_cmd = [
-            "curl", "-k", "-I", "-s", "-m", "5", "-L", "-4",
-            "--user-agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
-            test_url
-        ]
-
-        try:
-            proc_headers = await asyncio.create_subprocess_exec(
-                *headers_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout_headers, _ = await proc_headers.communicate()
-            headers_text = stdout_headers.decode('utf-8', errors='ignore')
-
-            # 3. ОСНОВНАЯ ЛОГИКА: Ищем keep-alive
-            has_keep_alive = False
-            for line in headers_text.split('\n'):
-                if line.lower().startswith('connection:'):
-                    if 'keep-alive' in line.lower():
-                        has_keep_alive = True
-                    break
-
-            # 4. ФИНАЛЬНОЕ РЕШЕНИЕ (как вы просили)
-            if has_keep_alive:
-                result["success"] = True
-                result["blocked"] = False
-                result["details"] = f"HTTP: код {curl_result.get('http_code', 'N/A')}, Connection: keep-alive"
-            else:
-                # Нет keep-alive = блокировка РКН
-                result["success"] = False
-                result["blocked"] = True
-                result["details"] = f"HTTP: код {curl_result.get('http_code', 'N/A')}, Connection: close или отсутствует (блокировка РКН)"
-
-        except Exception as e:
-            result["details"] = f"Ошибка проверки заголовков: {str(e)}"
-            result["success"] = False
-            result["blocked"] = True
-
-        result["protocol"] = "HTTP"
+        Раньше успех определялся по заголовку ``Connection: keep-alive``
+        у http-редиректа 301 — это подтверждало только ответ Cloudflare на
+        порт 80 и не проверяло https-страницу, которая в браузере не
+        открывалась. Теперь основной критерий — полный ответ https-страницы,
+        а Connection остаётся справочной строкой.
+        """
+        url = target.get("url") or "https://rutracker.org"
+        secure = url.replace("http://", "https://", 1) if url.startswith("http://") else url
+        probe = await test_probe.probe(secure, timeout=float(target.get("timeout", 6)))
+        result.update(self._probe_to_result(probe, "HTTPS"))
+        result["details"] = probe.detail
+        headers = await self._fetch_headers(secure)
+        connection = ""
+        for line in headers.splitlines():
+            if line.lower().startswith("connection:"):
+                connection = line.split(":", 1)[1].strip()
+                break
+        if connection:
+            result["details"] = f"{result['details']}; Connection: {connection}"
         return result
+
+    async def _fetch_headers(self, url: str, timeout: float = 5.0) -> str:
+        """Заголовки ответа (HEAD, без разворота редиректов); ошибки — пусто."""
+        cmd = [
+            "curl", "-sS", "-I", "-k", "-4",
+            "--connect-timeout", "3", "--max-time", f"{timeout:g}",
+            "-A", test_probe.USER_AGENT, url,
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+            )
+            stdout, _ = await proc.communicate()
+            return (stdout or b"").decode("utf-8", errors="ignore")
+        except Exception:  # noqa: BLE001 - заголовки нужны только справочно
+            return ""
+
     def _load_standard_targets(self) -> List[Dict]:
         """Загружает все стандартные цели"""
         targets = []
@@ -440,6 +398,69 @@ class StrategyTester:
                         })
 
         return targets
+
+    #: Цели первой фазы, если utils/quick_targets.txt отсутствует.
+    QUICK_TARGETS_FALLBACK = [
+        {"name": "YouTubeWeb", "url": "https://www.youtube.com", "ping_target": "www.youtube.com", "ping_only": False},
+        {"name": "YouTubeImage", "url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg", "ping_target": "i.ytimg.com", "ping_only": False},
+        {"name": "DiscordMain", "url": "https://discord.com", "ping_target": "discord.com", "ping_only": False},
+        {"name": "DiscordGateway", "url": "https://discord.com/api/v9/gateway", "ping_target": "discord.com", "ping_only": False},
+        {"name": "TelegramWeb", "url": "https://web.telegram.org", "ping_target": "web.telegram.org", "ping_only": False},
+        {"name": "TelegramAPI", "url": "https://api.telegram.org", "ping_target": "api.telegram.org", "ping_only": False},
+    ]
+
+    def _network_label(self) -> str:
+        """Имя интерфейса сети по умолчанию — для отчёта и профилей."""
+        try:
+            result = subprocess.run(
+                ["ip", "route", "show", "default"],
+                capture_output=True, text=True, timeout=2,
+            )
+            output = (result.stdout or "").strip()
+            parts = output.split()
+            if "dev" in parts:
+                index = parts.index("dev")
+                if index + 1 < len(parts):
+                    return parts[index + 1]
+        except Exception:  # noqa: BLE001 - сеть не критична для теста
+            pass
+        return "unknown"
+
+    def _load_quick_targets(self) -> List[Dict]:
+        """Короткий набор целей для первой фазы автоподбора (10 штук)."""
+        targets_file = self.utils_dir / "quick_targets.txt"
+        if not targets_file.exists():
+            return [dict(item) for item in self.QUICK_TARGETS_FALLBACK]
+        targets: List[Dict] = []
+        with open(targets_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                match = re.match(r'^\s*([A-Za-z0-9_]+)\s*=\s*"(.+)"\s*$', line)
+                if not match:
+                    continue
+                name, value = match.group(1), match.group(2)
+                if value.upper().startswith('PING:'):
+                    targets.append({
+                        "name": name,
+                        "ping_target": value[5:].strip(),
+                        "ping_only": True,
+                    })
+                    continue
+                from urllib.parse import urlparse
+                try:
+                    parsed = urlparse(value)
+                    ping_target = parsed.hostname or value
+                except Exception:
+                    ping_target = value
+                targets.append({
+                    "name": name,
+                    "url": value,
+                    "ping_target": ping_target,
+                    "ping_only": False,
+                })
+        return targets or [dict(item) for item in self.QUICK_TARGETS_FALLBACK]
 
     def _prepare_strategy_config(self, strategy_name: str) -> Optional[Path]:
         """
@@ -589,207 +610,103 @@ class StrategyTester:
         return result
 
     async def _json_test(self, target: Dict, result: Dict) -> Dict:
-        """Выполняет проверку JSON API"""
+        """Проверка JSON-цели: полное тело + разбор структуры."""
         url = target["url"]
-
-        # Тестируем разные протоколы
-        protocols = [
-            ("HTTP", ["--http1.1"]),
-            ("TLS1.2", ["--tlsv1.2", "--tls-max", "1.2"]),
-            ("TLS1.3", ["--tlsv1.3", "--tls-max", "1.3"])
-        ]
-
-        for proto_name, proto_args in protocols:
-            test_result = await self._json_request(url, proto_name, proto_args)
-
-            if test_result["success"]:
-                result.update(test_result)
-                return result
-            elif test_result["blocked"]:
-                result.update(test_result)
-                return result
-
-        # Если все протоколы не сработали
-        result["details"] = "Все протоколы не сработали"
-        return result
-
-    async def _curl_test(self, target: Dict, result: Dict) -> Dict:
-        """Выполняет HTTP тест через curl"""
-        url = target["url"]
-
-        # Тестируем разные протоколы
-        protocols = [
-            ("HTTP", ["--http1.1"]),
-            ("TLS1.2", ["--tlsv1.2", "--tls-max", "1.2"]),
-            ("TLS1.3", ["--tlsv1.3", "--tls-max", "1.3"])
-        ]
-
-        expected_codes = EXPECTED_HTTP_CODES.get(target.get("name", ""))
-
-        for proto_name, proto_args in protocols:
-            test_result = await self._curl_request(
-                url, proto_name, proto_args, expected_codes=expected_codes
-            )
-
-            if test_result["success"]:
-                result.update(test_result)
-                return result
-            elif test_result["blocked"]:
-                result.update(test_result)
-                return result
-
-        # Если все протоколы не сработали
-        result["details"] = "Все протоколы не сработали"
-        return result
-
-    async def _curl_request(
-        self, url: str, protocol: str, args: List[str], expected_codes: Optional[set] = None
-    ) -> Dict:
-        """Выполняет HTTP тест через curl с "умными" параметрами"""
-        # Пропускаем для Rutracker, так как у него свой тест
-        if "rutracker.org" in url:
-            return {
-                "protocol": protocol,
-                "success": False,
-                "blocked": False,
-                "details": "Rutracker тестируется отдельным методом"
-            }
-
-        # Используем новую "умную" проверку с аргументами протокола
-        curl_result = await self._smart_curl_check(
-            url, method="HEAD", extra_args=args, expected_codes=expected_codes
+        probe = await test_probe.probe(
+            url,
+            timeout=float(target.get("timeout", 5)),
+            expected_codes={"200"},
+            extra_args=["-H", "Accept: application/json", "-H", "User-Agent: Zapret-Tester/1.0"],
         )
+        if not probe.success:
+            result.update(self._probe_to_result(probe, "JSON"))
+            return result
 
-        # Обогащаем результат информацией о протоколе
-        curl_result["protocol"] = protocol
-        return curl_result
-
-    async def _json_request(self, url: str, protocol: str, args: List[str]) -> Dict:
-        """Выполняет запрос и проверяет корректность JSON"""
-        # Команда для получения статуса и времени
-        status_cmd = ['curl', '-s', '-L', '-m', '1',
-                    '-H', 'Accept: application/json',
-                    '-H', 'User-Agent: Zapret-Tester/1.0',
-                    '-o', '/dev/null',
-                    '-w', '%{http_code}::%{time_total}']
-        status_cmd.extend(args)
-        status_cmd.append(url)
-
-        # Команда для получения контента
-        content_cmd = ['curl', '-s', '-L', '-m', '1',
-                    '-H', 'Accept: application/json',
-                    '-H', 'User-Agent: Zapret-Tester/1.0']
-        content_cmd.extend(args)
-        content_cmd.append(url)
-
-        result = {
-            "protocol": protocol,
-            "success": False,
-            "blocked": False,
-            "details": ""
-        }
+        body = await self._fetch_body(url, timeout=3.0)
+        if not body:
+            result.update(self._probe_to_result(probe, "JSON"))
+            result["success"] = False
+            result["reason"] = test_probe.REASON_EMPTY
+            result["details"] = "JSON: пустой ответ"
+            return result
 
         try:
-            # Получаем статус и время
-            proc_status = await asyncio.create_subprocess_exec(
-                *status_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
+            data = json.loads(body)
+        except json.JSONDecodeError as exc:
+            result.update(self._probe_to_result(probe, "JSON"))
+            result["success"] = False
+            result["reason"] = test_probe.REASON_ERROR
+            result["details"] = f"JSON: невалидный ({exc})"
+            return result
 
-            stdout_status, stderr_status = await proc_status.communicate()
-            status_output = stdout_status.decode('utf-8', errors='ignore').strip()
-            error_output = stderr_status.decode('utf-8', errors='ignore').lower()
-
-            if proc_status.returncode == 0 and '::' in status_output:
-                http_code, time_taken = status_output.split('::')
-
-                # Проверяем успешный статус
-                if http_code == '200':  # Только 200, так как нам нужен валидный JSON
-                    # Теперь получаем контент
-                    proc_content = await asyncio.create_subprocess_exec(
-                        *content_cmd,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE
-                    )
-
-                    stdout_content, stderr_content = await proc_content.communicate()
-                    json_content = stdout_content.decode('utf-8', errors='ignore').strip()
-
-                    if json_content:
-                        try:
-                            # Пробуем распарсить JSON
-                            json_data = json.loads(json_content)
-
-                            # Проверяем структуру JSON (ожидаем список или словарь)
-                            if isinstance(json_data, list):
-                                # Для первого URL: проверяем, что это список объектов
-                                if len(json_data) > 0 and isinstance(json_data[0], dict):
-                                    # Проверяем наличие ожидаемых полей для Decky plugins
-                                    first_item = json_data[0]
-                                    expected_fields = ['id', 'name', 'versions']
-                                    found_fields = [field for field in expected_fields if field in first_item]
-
-                                    if len(found_fields) >= 2:  # Хотя бы 2 из 3 полей
-                                        result["success"] = True
-                                        result["details"] = f"{protocol}: JSON валиден (список плагинов), {len(json_data)} элементов, время {time_taken}с"
-                                    else:
-                                        # Проверяем другие возможные структуры
-                                        if 'name' in first_item or 'author' in first_item or 'description' in first_item:
-                                            result["success"] = True
-                                            result["details"] = f"{protocol}: JSON валиден (альтернативный формат), {len(json_data)} элементов, время {time_taken}с"
-                                        else:
-                                            result["details"] = f"{protocol}: Неожиданная структура списка"
-                                else:
-                                    result["details"] = f"{protocol}: Пустой список или элементы не являются объектами"
-
-                            elif isinstance(json_data, dict):
-                                # Для второго URL: проверяем структуру словаря
-                                expected_fields = ['id', 'name', 'author', 'description', 'tags', 'versions']
-                                found_fields = [field for field in expected_fields if field in json_data]
-
-                                if len(found_fields) >= 3:  # Хотя бы 3 из ожидаемых полей
-                                    result["success"] = True
-                                    result["details"] = f"{protocol}: JSON валиден (объект плагина), {len(found_fields)} полей, время {time_taken}с"
-                                else:
-                                    # Проверяем, может быть это просто объект с данными
-                                    if len(json_data) > 0:
-                                        result["success"] = True
-                                        result["details"] = f"{protocol}: JSON валиден (объект), {len(json_data)} полей, время {time_taken}с"
-                                    else:
-                                        result["details"] = f"{protocol}: Пустой объект"
-                            else:
-                                result["details"] = f"{protocol}: Ответ не является JSON объектом/массивом"
-
-                        except json.JSONDecodeError as e:
-                            result["details"] = f"{protocol}: Невалидный JSON ({str(e)})"
-                        except Exception as e:
-                            result["details"] = f"{protocol}: Ошибка обработки JSON ({str(e)})"
-                    else:
-                        result["details"] = f"{protocol}: Пустой ответ"
-                else:
-                    result["details"] = f"{protocol}: код {http_code} (ожидался 200)"
-            elif 'ssl' in error_output or 'certificate' in error_output:
-                result["blocked"] = True
-                result["details"] = f"{protocol}: SSL блокировка"
-            elif 'reset' in error_output or 'rst' in error_output:
-                result["blocked"] = True
-                result["details"] = f"{protocol}: сброс соединения"
-            elif 'timed out' in error_output or 'timeout' in error_output:
-                result["details"] = f"{protocol}: таймаут"
-            elif 'could not resolve' in error_output:
-                result["details"] = f"{protocol}: DNS ошибка"
-            else:
-                result["details"] = f"{protocol}: ошибка {proc_status.returncode}"
-
-        except Exception as e:
-            result["details"] = f"{protocol}: исключение {str(e)}"
-
+        result.update(self._probe_to_result(probe, "JSON"))
+        result["success"] = False
+        result["details"] = "JSON: ответ не является объектом/массивом"
+        if isinstance(data, list):
+            if data and isinstance(data[0], dict):
+                expected = ("id", "name", "versions")
+                found = [key for key in expected if key in data[0]]
+                if len(found) >= 2 or any(key in data[0] for key in ("name", "author", "description")):
+                    result["success"] = True
+                    result["details"] = f"JSON: список, {len(data)} элементов"
+        elif isinstance(data, dict):
+            if len(data) >= 3:
+                result["success"] = True
+                result["details"] = f"JSON: объект, {len(data)} полей"
         return result
 
-    async def test_strategy(self, strategy_name: str, mode: str = "standard") -> Dict:
+    async def _fetch_body(self, url: str, timeout: float = 3.0) -> str:
+        """Забирает тело (для JSON-проверок); ошибки — пустая строка."""
+        cmd = [
+            "curl", "-s", "-L", "-k", "-4", "--max-time", f"{timeout:g}",
+            "-A", test_probe.USER_AGENT, url,
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+            )
+            stdout, _ = await proc.communicate()
+            return (stdout or b"").decode("utf-8", errors="ignore").strip()
+        except Exception:  # noqa: BLE001 - тело нужно только для JSON
+            return ""
+
+    async def _curl_test(self, target: Dict, result: Dict) -> Dict:
+        """HTTP-проверка: GET с полным телом.
+
+        TLS1.2 пробуется повторно только если первый запрос упал на TLS:
+        держать три «протокола» на каждую цель дорого и больше не нужно.
         """
-        Тестирует одну стратегию
+        url = target["url"]
+        expected_codes = EXPECTED_HTTP_CODES.get(target.get("name", ""))
+        timeout = float(target.get("timeout", 5))
+        probe = await test_probe.probe(
+            url, timeout=timeout, expected_codes=expected_codes
+        )
+        protocol = "HTTP"
+        if not probe.success and probe.reason == test_probe.REASON_TLS:
+            retry = await test_probe.probe(
+                url,
+                timeout=timeout,
+                expected_codes=expected_codes,
+                extra_args=["--tlsv1.2", "--tls-max", "1.2"],
+            )
+            if retry.success:
+                protocol = "TLS1.2"
+            probe = retry if retry.success else probe
+        result.update(self._probe_to_result(probe, protocol))
+        return result
+
+    async def test_strategy(
+        self,
+        strategy_name: str,
+        mode: str = "standard",
+        targets: Optional[List[Dict]] = None,
+        phase: str = "full",
+    ) -> Dict:
+        """Тестирует одну стратегию на заданном наборе целей.
+
+        phase="quick" — короткий набор для отсева, phase="full" — полный набор
+        (вызывается только для финалистов).
         """
         # Проверяем флаг остановки в начале
         if self.stop_requested:
@@ -817,8 +734,9 @@ class StrategyTester:
         # Проверяем статус службы перед тестом
         self.check_service_status()
 
-        # Загружаем цели
-        targets = self._load_targets(mode)
+        # Загружаем цели (фаза 1 передаёт короткий список явно)
+        if targets is None:
+            targets = self._load_targets(mode)
 
         # ОПРЕДЕЛЯЕМ КРИТИЧЕСКИЕ ЦЕЛИ ИЗ ЗАГРУЖЕННЫХ ТАРГЕТОВ
         critical_targets = {
@@ -891,9 +809,10 @@ class StrategyTester:
         if not success:
             print(f"  Предупреждение: {output}")
 
-        # Убиваем оставшиеся процессы nfqws
+        # Убиваем оставшиеся процессы nfqws и ждём, пока они реально уйдут.
+        pid_before = self._nfqws_pid()
         self._run_command("pkill -9 nfqws", use_sudo=True)
-        await asyncio.sleep(2)
+        await self._wait_until(lambda: not self._nfqws_running(), 2.0)
 
         try:
             # ВРЕМЕННО ЗАМЕНЯЕМ КОНФИГ И ЗАПУСКАЕМ СЛУЖБУ
@@ -925,7 +844,7 @@ class StrategyTester:
 
                 # Останавливаем службу
                 self._run_command("systemctl stop zapret", use_sudo=True)
-                await asyncio.sleep(2)
+                await self._wait_until(lambda: not self._nfqws_running(), 2.0)
 
                 # Запускаем службу (она использует обновленный config.txt)
                 success, output = self._run_command("systemctl start zapret", use_sudo=True, timeout=10)
@@ -937,9 +856,28 @@ class StrategyTester:
                     manual_cmd = f"systemd-run --unit=zapret-test-{strategy_name} systemctl start zapret"
                     success, output = self._run_command(manual_cmd, use_sudo=True, timeout=10)
 
-                # Даем время на запуск
-                print("  Ожидание запуска (5 секунд)...")
-                await asyncio.sleep(5)
+                # Ждём активный юнит и живой nfqws, но главное — НОВЫЙ процесс:
+                # иначе стартер мог выйти из-за «pidof nfqws уже есть», и тест
+                # пошёл бы на прежней стратегии.
+                def switched() -> bool:
+                    pid = self._nfqws_pid()
+                    return pid is not None and pid != pid_before
+
+                print("  Ожидание переключения на новую стратегию...")
+                await self._wait_until(
+                    lambda: self._service_active() and self._nfqws_running(), 3.0
+                )
+                if not await self._wait_until(switched, 3.0):
+                    print("  ⚠️  nfqws не перезапустился с новой стратегией — повторяю")
+                    self._run_command("systemctl stop zapret", use_sudo=True)
+                    self._run_command("pkill -9 nfqws", use_sudo=True)
+                    await self._wait_until(lambda: not self._nfqws_running(), 2.0)
+                    self._run_command("systemctl start zapret", use_sudo=True, timeout=10)
+                    await self._wait_until(switched, 3.0)
+                pid_after = self._nfqws_pid()
+                print(f"  nfqws pid: {pid_before or '—'} → {pid_after or '—'}")
+                # Правила NFQUEUE должны встать до первых пакетов теста.
+                await asyncio.sleep(self.NFQWS_SETTLE_SECONDS)
 
                 # Проверяем статус службы
                 status_success, status_output = self._run_command("systemctl is-active zapret", use_sudo=False)
@@ -963,15 +901,20 @@ class StrategyTester:
             failed = 0
             blocked = 0
 
-            for target in targets:
+            semaphore = asyncio.Semaphore(8)
 
-                # ПРОВЕРЯЕМ ФЛАГ ОСТАНОВКИ ПЕРЕД КАЖДОЙ ЦЕЛЬЮ
-                if self.stop_requested:
-                    print(f"  ⏹️  Остановка тестирования текущей стратегии")
-                    break
+            async def run_one(target: Dict) -> Dict:
+                async with semaphore:
+                    if self.stop_requested:
+                        return {"target_name": target["name"], "stopped": True}
+                    item = await self._test_single_target(target)
+                    item["strategy"] = strategy_name
+                    return item
 
-                target_result = await self._test_single_target(target)
-                target_result["strategy"] = strategy_name
+            checked = await asyncio.gather(*(run_one(target) for target in targets))
+            for target, target_result in zip(targets, checked):
+                if target_result.get("stopped"):
+                    continue
                 target_results.append(target_result)
 
                 if target_result["success"]:
@@ -984,7 +927,6 @@ class StrategyTester:
                     failed += 1
                     status = "✗ ОШИБКА"
 
-                # ВЕРНУЛИ ДЕТАЛЬНЫЙ ВЫВОД С ПРИЧИНОЙ
                 details = target_result.get('details', '')
                 if details:
                     print(f"    {status}: {target['name']} - {details}")
@@ -1237,9 +1179,27 @@ class StrategyTester:
                 )
 
         # Собираем результаты
+        latencies = [
+            int(item.get("ttfb_ms") or 0)
+            for item in target_results
+            if item.get("success") and item.get("ttfb_ms")
+        ]
+        video_loaded = False
+        video_detail = ""
+        if phase == "full" and self.video_probe and successful > 0:
+            try:
+                video = await test_probe.probe_video(timeout=6.0)
+                video_loaded = video.success
+                video_detail = video.detail
+            except Exception as exc:  # noqa: BLE001 - видео не должно ронять прогон
+                video_detail = f"ошибка видео-пробы: {exc}"
         results = {
             "strategy": strategy_name,
             "mode": mode,
+            "phase": phase,
+            "avg_ms": round(sum(latencies) / len(latencies)) if latencies else 0,
+            "video_loaded": video_loaded,
+            "video_detail": video_detail,
             "timestamp": datetime.now().isoformat(),
             "total_targets": len(targets),
             "successful": successful,
@@ -1265,6 +1225,32 @@ class StrategyTester:
             print(f"  ⏹️  Тестирование стратегии остановлено досрочно")
 
         return results
+
+    async def _wait_until(self, predicate, timeout: float, step: float = 0.1) -> bool:
+        """Ждёт выполнения предиката (вместо фиксированных пауз)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            await asyncio.sleep(step)
+        return bool(predicate())
+
+    def _service_active(self) -> bool:
+        ok, out = self._run_command("systemctl is-active zapret", use_sudo=False)
+        return ok and "active" in (out or "").lower()
+
+    def _nfqws_running(self) -> bool:
+        return self._nfqws_pid() is not None
+
+    def _nfqws_pid(self) -> Optional[int]:
+        ok, out = self._run_command("pgrep -x nfqws", use_sudo=False)
+        if not ok or not (out or "").strip():
+            return None
+        try:
+            pid = int((out or "").split()[0])
+        except (TypeError, ValueError):
+            return None
+        return pid if pid > 0 else None
 
     def check_service_status(self) -> bool:
         """
@@ -1335,10 +1321,8 @@ class StrategyTester:
 
         report_path = self.reports_dir / filename
 
-        # Сортируем результаты по эффективности
-        sorted_results = sorted(results,
-                              key=lambda x: x.get('success_rate', 0),
-                              reverse=True)
+        # Порядок отчёта = порядок выбора лучшей (единый ключ).
+        sorted_results = sorted(results, key=strategy_rank_key, reverse=True)
 
         # Генерируем HTML
         html = self._generate_html_report(sorted_results)
@@ -1353,8 +1337,43 @@ class StrategyTester:
         except Exception as e:
             print(f"⚠️ Не удалось сохранить данные отчёта (JSON): {e}")
 
+        # Профиль сети: последние результаты по интерфейсу, чтобы позже
+        # сравнивать сети и не терять историю.
+        try:
+            self._save_network_profile(sorted_results)
+        except Exception as e:  # noqa: BLE001 - профиль не критичен
+            print(f"⚠️ Не удалось сохранить профиль сети: {e}")
+
         print(f"\n📄 Отчет сохранен: {report_path}")
         return str(report_path)
+
+    def _save_network_profile(self, results: List[Dict]) -> str:
+        """Обновляет utils/tester_profiles.json записью по текущей сети."""
+        path = self.utils_dir / "tester_profiles.json"
+        data: Dict = {}
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        rows = [
+            {
+                "name": item.get("strategy") or item.get("name") or "",
+                "phase": item.get("phase", "full"),
+                "success_rate": round(float(item.get("success_rate", 0) or 0), 1),
+                "avg_ms": int(item.get("avg_ms", 0) or 0),
+            }
+            for item in results[:20]
+            if item.get("phase") == "full"
+        ]
+        data[self._network_label()] = {
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "results": rows,
+        }
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return str(path)
 
     def save_report_data(self, results: List[Dict], report_path: Path) -> str:
         """Сохраняет машиночитаемые данные отчёта в JSON рядом с HTML.
@@ -1365,6 +1384,7 @@ class StrategyTester:
         modes = {str(r.get("mode", "standard")) for r in results}
         payload = {
             "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "network": self._network_label(),
             "mode": next(iter(modes)) if len(modes) == 1 else "mixed",
             "html_file": Path(report_path).name,
             "results": [self._report_row(result) for result in results],
@@ -1380,6 +1400,11 @@ class StrategyTester:
         return {
             "name": result.get("strategy") or result.get("name") or "—",
             "mode": result.get("mode", "standard"),
+            "phase": result.get("phase", "full"),
+            "avg_ms": int(result.get("avg_ms", 0) or 0),
+            "video_loaded": bool(result.get("video_loaded", False)),
+            "quick_passed": int(result.get("quick_passed", 0) or 0),
+            "quick_total": int(result.get("quick_total", 0) or 0),
             "success_rate": round(float(result.get("success_rate", 0) or 0), 1),
             "successful": int(result.get("successful", 0) or 0),
             "failed": int(result.get("failed", 0) or 0),
@@ -1396,6 +1421,8 @@ class StrategyTester:
                     "name": t.get("target_name", "—"),
                     "success": bool(t.get("success", False)),
                     "blocked": bool(t.get("blocked", False)),
+                    "reason": t.get("reason", ""),
+                    "ttfb_ms": int(t.get("ttfb_ms", 0) or 0),
                     "details": t.get("details", ""),
                 }
                 for t in result.get("target_results", []) or []
@@ -2271,10 +2298,20 @@ class StrategyTester:
 
     async def run_full_test(self, mode: str = "standard",
                             strategies: Optional[List[str]] = None,
-                            stop_callback: Optional[callable] = None) -> List[Dict]:
+                            stop_callback: Optional[callable] = None,
+                            progress_callback: Optional[callable] = None) -> List[Dict]:
         """
         Выполняет полное тестирование всех стратегий
         """
+        def report_progress(phase: str, current: int, total: int, label: str = "") -> None:
+            """Сообщает интерфейсу, какая фаза и какая стратегия сейчас идёт."""
+            if progress_callback is None:
+                return
+            try:
+                progress_callback(phase, int(current), int(total), str(label))
+            except Exception:  # noqa: BLE001 - прогресс не должен рушить прогон
+                pass
+
         print("🚀 Zapret DPI Strategy Tester")
         print("="*60)
 
@@ -2293,117 +2330,175 @@ class StrategyTester:
         print(f"📁 Папка стратегий: {self.strategies_dir}")
         print(f"📋 Будет протестировано: {len(strategies)} стратегий")
         print(f"🎯 Режим тестирования: {mode}")
+        print(f"🌐 Сеть: {self._network_label()}")
         print("="*60)
 
-        all_results = []
+        all_results: List[Dict] = []
+        quick_results: Dict[str, Dict] = {}
+        final_results: Dict[str, Dict] = {}
+        finalists: List[str] = []
+        quick_targets = self._load_quick_targets()
+        full_targets = self._load_targets(mode)
+        print(
+            f"🔎 Быстрых целей: {len(quick_targets)}, полный набор: {len(full_targets)}"
+        )
 
-        for i, strategy in enumerate(strategies, 1):
-            # ПРОВЕРЯЕМ, НЕ ЗАПРОШЕНА ЛИ ОСТАНОВКА
-            if self.stop_requested:
-                print(f"\n⏹️  Тестирование остановлено пользователем")
-                print(f"   Завершено стратегий: {i-1}/{len(strategies)}")
-                break
+        def stop_now() -> bool:
+            return self.stop_requested or bool(stop_callback and stop_callback())
 
-            # Также проверяем callback, если он предоставлен
-            if stop_callback and stop_callback():
-                print(f"\n⏹️  Тестирование остановлено через callback")
-                print(f"   Завершено стратегий: {i-1}/{len(strategies)}")
-                break
+        def print_rating(result: Dict) -> None:
+            if mode == "YouTube/Discord":
+                youtube_passed = result.get('youtube_passed')
+                discord_passed = result.get('discord_passed')
+                telegram_passed = result.get('telegram_passed')
 
-            print(f"\n[{i}/{len(strategies)}] Тестируем стратегию: {strategy}")
+                def mark(value):
+                    if value is True:
+                        return "✅"
+                    if value is None:
+                        return "➖"
+                    return "❌"
 
-            try:
-                result = await self.test_strategy(strategy, mode)
-
-                if result.get('error') == 'Test stopped by user':
-                    print(f"   ⏹️  Тестирование стратегии остановлено")
-                    all_results.append(result)
-                    break
-
-                all_results.append(result)
-
-                # ВЫВОД ИТОГОВ В ЗАВИСИМОСТИ ОТ РЕЖИМА
-                if mode == "YouTube/Discord":
-                    # РЕЖИМ YouTube/Discord/Telegram - оценка по критическим тестам
-                    youtube_passed = result.get('youtube_passed')
-                    discord_passed = result.get('discord_passed')
-                    telegram_passed = result.get('telegram_passed')
-
-                    def _mark(value):
-                        if value is True:
-                            return "✅"
-                        if value is None:
-                            return "➖"
-                        return "❌"
-
-                    marks = (
-                        f"YouTube: {_mark(youtube_passed)}, "
-                        f"Discord: {_mark(discord_passed)}, "
-                        f"Telegram: {_mark(telegram_passed)}"
-                    )
-                    checked = [v for v in (youtube_passed, discord_passed, telegram_passed) if v is not None]
-
-                    if checked and all(v is True for v in checked):
-                        rating = "⭐ ОТЛИЧНО"
-                    elif any(v is True for v in checked):
-                        rating = "⚠️  ЧАСТИЧНО"
-                    elif checked:
-                        rating = "❌ ПЛОХО"
-                    else:
-                        rating = "❓ НЕИЗВЕСТНО"
-                    print(f"   Результат: {rating} ({marks})")
-
-                elif mode == "dpi":
-                    # РЕЖИМ DPI - только техническая оценка
-                    success_rate = result.get('success_rate', 0)
-                    if success_rate >= 80:
-                        rating = "✅ ХОРОШО"
-                    elif success_rate >= 60:
-                        rating = "⚠️  НОРМАЛЬНО"
-                    else:
-                        rating = "❌ ПЛОХО"
-                    print(f"   Результат: {rating} ({success_rate:.1f}%)")
-
+                marks = (
+                    f"YouTube: {mark(youtube_passed)}, "
+                    f"Discord: {mark(discord_passed)}, "
+                    f"Telegram: {mark(telegram_passed)}"
+                )
+                checked = [v for v in (youtube_passed, discord_passed, telegram_passed) if v is not None]
+                if checked and all(v is True for v in checked):
+                    rating = "⭐ ОТЛИЧНО"
+                elif any(v is True for v in checked):
+                    rating = "⚠️  ЧАСТИЧНО"
+                elif checked:
+                    rating = "❌ ПЛОХО"
                 else:
-                    # СТАНДАРТНЫЙ РЕЖИМ - старый подход с процентами
-                    success = result.get('successful', 0)
-                    total = result.get('total_targets', 0)
-                    success_rate = result.get('success_rate', 0)
-                    youtube_passed = result.get('youtube_passed', False)
-                    discord_passed = result.get('discord_passed', False)
+                    rating = "❓ НЕИЗВЕСТНО"
+                print(f"   Результат: {rating} ({marks})")
+                return
 
-                    if success_rate >= 80 and youtube_passed and discord_passed:
-                        rating = "⭐ ОТЛИЧНО"
-                    elif success_rate >= 60 and (youtube_passed or discord_passed):
-                        rating = "✅ ХОРОШО"
-                    elif success_rate >= 60:
-                        rating = "⚠️  НОРМАЛЬНО"
-                    else:
-                        rating = "❌ ПЛОХО"
+            success = result.get('successful', 0)
+            total = result.get('total_targets', 0)
+            success_rate = result.get('success_rate', 0)
+            if mode == "dpi":
+                if success_rate >= 80:
+                    rating = "✅ ХОРОШО"
+                elif success_rate >= 60:
+                    rating = "⚠️  НОРМАЛЬНО"
+                else:
+                    rating = "❌ ПЛОХО"
+                print(f"   Результат: {rating} ({success_rate:.1f}%)")
+                return
 
-                    # Дополнительная информация для стандартного режима
-                    yt_status = "✅" if youtube_passed else "❌"
-                    dc_status = "✅" if discord_passed else "❌"
-                    print(f"   Результат: {rating} ({success}/{total} успешно, {success_rate:.1f}%)")
-                    tg_passed = result.get('telegram_passed')
-                    if tg_passed is None:
-                        print(f"              YouTube: {yt_status}, Discord: {dc_status}")
-                    else:
-                        tg_status = "✅" if tg_passed else "❌"
-                        print(f"              YouTube: {yt_status}, Discord: {dc_status}, Telegram: {tg_status}")
+            youtube_passed = result.get('youtube_passed', False)
+            discord_passed = result.get('discord_passed', False)
+            if success_rate >= 80 and youtube_passed and discord_passed:
+                rating = "⭐ ОТЛИЧНО"
+            elif success_rate >= 60 and (youtube_passed or discord_passed):
+                rating = "✅ ХОРОШО"
+            elif success_rate >= 60:
+                rating = "⚠️  НОРМАЛЬНО"
+            else:
+                rating = "❌ ПЛОХО"
+            yt_status = "✅" if youtube_passed else "❌"
+            dc_status = "✅" if discord_passed else "❌"
+            print(f"   Результат: {rating} ({success}/{total} успешно, {success_rate:.1f}%)")
+            tg_passed = result.get('telegram_passed')
+            if tg_passed is None:
+                print(f"              YouTube: {yt_status}, Discord: {dc_status}")
+            else:
+                tg_status = "✅" if tg_passed else "❌"
+                print(f"              YouTube: {yt_status}, Discord: {dc_status}, Telegram: {tg_status}")
 
-            except Exception as e:
-                print(f"   ❌ Ошибка тестирования: {e}")
-                all_results.append({
+        # --- Фаза 1: отсев по быстрым целям --------------------------------
+        print(f"\n🔎 Фаза 1: {len(strategies)} стратегий по {len(quick_targets)} быстрым целям")
+        report_progress("Фаза 1", 0, len(strategies))
+        for i, strategy in enumerate(strategies, 1):
+            report_progress("Фаза 1", i, len(strategies), strategy)
+            if stop_now():
+                print("\n⏹️  Тестирование остановлено пользователем")
+                break
+            print(f"\n[Фаза 1: {i}/{len(strategies)}] {strategy}")
+            try:
+                result = await self.test_strategy(
+                    strategy, mode, targets=quick_targets, phase="quick"
+                )
+            except Exception as exc:  # noqa: BLE001 - одна стратегия не должна рушить прогон
+                print(f"   ❌ Ошибка быстрой проверки: {exc}")
+                result = {
                     "strategy": strategy,
-                    "error": str(e),
-                    "success": False
-                })
+                    "mode": mode,
+                    "phase": "quick",
+                    "error": str(exc),
+                    "success": False,
+                    "success_rate": 0,
+                    "successful": 0,
+                    "total_targets": len(quick_targets),
+                    "target_results": [],
+                }
+            quick_results[strategy] = result
+            passed = int(result.get("successful", 0) or 0)
+            total = int(result.get("total_targets", 0) or 0)
+            print(f"   Быстрый результат: {passed}/{total}")
+            if result.get("error") == "Test stopped by user":
+                break
+
+        # --- Финалисты -----------------------------------------------------
+        # В полную фазу идут ВСЕ стратегии с максимальным результатом быстрой
+        # фазы (9/9 → все, у кого 9/9; 8/9 → все, у кого 8/9), а не top-N:
+        # иначе при равенстве отбрасывалась бы часть лучших.
+        if not stop_now():
+            quick_success = {
+                name: int(quick_results.get(name, {}).get("successful", 0) or 0)
+                for name in strategies
+            }
+            best_quick = max(quick_success.values(), default=0)
+            if best_quick > 0:
+                finalists = [
+                    name for name in strategies if quick_success[name] == best_quick
+                ]
+            print(
+                f"\n🏁 Лучший быстрый результат: {best_quick}/{len(quick_targets)}, "
+                f"финалистов: {len(finalists)}"
+            )
+        print(f"🏁 Финалисты: {', '.join(finalists) or '—'}")
+
+        # --- Фаза 2: полный набор только для финалистов --------------------
+        report_progress("Фаза 2", 0, len(finalists))
+        for j, strategy in enumerate(finalists, 1):
+            report_progress("Фаза 2", j, len(finalists), strategy)
+            if stop_now():
+                print("\n⏹️  Фаза 2 остановлена пользователем")
+                break
+            print(f"\n[Фаза 2: {j}/{len(finalists)}] {strategy} — {len(full_targets)} целей")
+            try:
+                result = await self.test_strategy(strategy, mode, phase="full")
+            except Exception as exc:  # noqa: BLE001
+                print(f"   ❌ Ошибка полной проверки: {exc}")
+                continue
+            result["quick_passed"] = int(quick_results.get(strategy, {}).get("successful", 0) or 0)
+            result["quick_total"] = int(quick_results.get(strategy, {}).get("total_targets", 0) or 0)
+            final_results[strategy] = result
+            print_rating(result)
+            if result.get("error") == "Test stopped by user":
+                break
+
+        # --- Итог: полные результаты финалистов + быстрые остальных --------
+        for name in strategies:
+            if name in final_results:
+                continue
+            quick = quick_results.get(name)
+            if quick:
+                all_results.append(quick)
+        all_results = list(final_results.values()) + all_results
 
         if all_results and not self.stop_requested:
             # СОХРАНЯЕМ СПИСОК РАБОЧИХ СТРАТЕГИЙ В ЗАВИСИМОСТИ ОТ РЕЖИМА
             working_names = []
             for result in all_results:
+                # Быстрый прогон не подтверждает работоспособность: в рабочие
+                # попадают только стратегии, прошедшие полный набор целей.
+                if result.get("phase") != "full":
+                    continue
                 success_rate = result.get('success_rate', 0)
                 youtube_passed = result.get('youtube_passed', False)
                 discord_passed = result.get('discord_passed', False)
@@ -2455,6 +2550,7 @@ class StrategyTester:
             else:
                 report_filename = f"standard_test_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html"
 
+            report_progress("Готово", len(all_results), len(all_results))
             report_path = self.generate_report(all_results, report_filename)
 
             if mode == "YouTube/Discord":
@@ -2481,6 +2577,7 @@ class StrategyTester:
                 report_path = self.generate_report(all_results, report_filename)
                 print(f"📄 Частичный отчет сохранен: {report_path}")
 
+        report_progress("Готово", len(all_results), len(all_results))
         return all_results
 
 # Упрощенная функция для использования

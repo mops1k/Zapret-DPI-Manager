@@ -52,6 +52,12 @@ jobs:
       - name: Strategy files (placeholders, format)
         run: python tools/validate_strategies.py
 
+      - name: Probe detects truncated and slow responses
+        run: python tools/check_probe.py
+
+      - name: Two-phase strategy test orchestration (offline)
+        run: python tools/check_tester_flow.py
+
       - name: Flowseal conversion matches files/strategy
         run: python tools/convert_flowseal_strategies.py --check
 
