@@ -1,9 +1,13 @@
 """Обновление стратегий и payload'ов из Flowseal без полного обновления приложения.
 
-Источник — репозиторий Flowseal/zapret-discord-youtube (ветка main). Скачивается
-один tarball ветки, из него берутся .bat-стратегии (конвертируются в формат
-менеджера модулем core/flowseal_convert.py), payload'ы bin/*.bin и списки
-lists/*.txt (мержатся: строки источника добавляются к нашим, ничего не удаляется).
+Источник — репозиторий Flowseal/zapret-discord-youtube, но не ветка main:
+с 2026-11-22 все .bat переведены на winws2 + Lua (zapret2), а nfqws такие
+правила не понимает. Поэтому обновление закреплено на последнем коммите с
+winws.exe (FLOWSEAL_COMPAT_COMMIT в core/flowseal_convert.py). Скачивается
+один tarball этого коммита, из него берутся .bat-стратегии (конвертируются в
+формат менеджера модулем core/flowseal_convert.py), payload'ы bin/*.bin и
+списки lists/*.txt (мержатся: строки источника добавляются к нашим, ничего
+не удаляется). Стратегии winws2, если попадутся, пропускаются с пояснением.
 
 Что НЕ трогается:
   * files/lists/*_user.txt — пользовательские списки;
@@ -20,9 +24,7 @@ payload'ов не появятся в /opt/zapret. Перед записью д�
 
 from __future__ import annotations
 
-import json
 import os
-import re
 import shutil
 import tarfile
 import tempfile
@@ -35,6 +37,7 @@ from core.app_logging import get_error_logger
 from core.github_fetch import fetch_bytes
 from core.flowseal_convert import (
     FLOWSEAL_BIN_FILES,
+    FLOWSEAL_COMPAT_COMMIT,
     FLOWSEAL_LIST_FILES,
     NAME_MAP,
     convert_bat_text,
@@ -47,14 +50,11 @@ from core.sudo_helper import run_sudo, sudo_available
 
 FLOWSEAL_REPO = "Flowseal/zapret-discord-youtube"
 FLOWSEAL_BRANCH = "main"
-# Atom-лента коммитов: не подпадает под лимит GitHub API (60 запросов/час на IP).
-FLOWSEAL_ATOM_URL = f"https://github.com/{FLOWSEAL_REPO}/commits/{FLOWSEAL_BRANCH}.atom"
-FLOWSEAL_COMMIT_API = f"https://api.github.com/repos/{FLOWSEAL_REPO}/commits/{FLOWSEAL_BRANCH}"
+# Стратегии качаются с закреплённого коммита (последний winws.exe), а не с main:
+# в main с 2026-11-22 только winws2 + Lua, которые nfqws не поддерживает.
 FLOWSEAL_TARBALL_URL = (
-    f"https://codeload.github.com/{FLOWSEAL_REPO}/tar.gz/refs/heads/{FLOWSEAL_BRANCH}"
+    f"https://codeload.github.com/{FLOWSEAL_REPO}/tar.gz/{FLOWSEAL_COMPAT_COMMIT}"
 )
-
-COMMIT_SHA_RE = re.compile(r"Grit::Commit/([0-9a-f]{40})")
 
 # Скрипты службы, которые могут меняться вместе со стратегиями (новые плейсхолдеры).
 SYSTEM_FILES = ("starter.sh", "stopper.sh")
@@ -72,13 +72,6 @@ def manager_dir() -> Path:
 def cache_dir() -> Path:
     """Каталог состояния приложения (резервные копии, версии)."""
     return Path.home() / ".cache" / "zapret_dpi_manager"
-
-
-def _http_get(url: str, timeout: float = 20.0) -> bytes:
-    """GET с User-Agent; исключения не глотает — их разбирает вызывающий код."""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        return response.read()
 
 
 def _http_error_text(exc: Exception, what: str) -> str:
@@ -172,40 +165,13 @@ class FlowsealStrategiesUpdater:
     # --- проверка обновления ------------------------------------------------
 
     def check_for_update(self) -> tuple[str | None, str | None]:
-        """Возвращает (sha последнего коммита Flowseal, ошибка).
+        """Возвращает (SHA закреплённого источника стратегий, ошибка).
 
-        Основной способ — Atom-лента коммитов (без лимита API); GitHub API
-        используется как резервный, если лента недоступна.
+        Источник закреплён на последнем коммите Flowseal с .bat для winws.exe:
+        более новые стратегии используют winws2 + Lua (zapret2) и несовместимы
+        с nfqws. Сети не требует — SHA константа.
         """
-        sha, error = self._check_via_atom()
-        if sha:
-            return sha, None
-        api_sha, api_error = self._check_via_api()
-        if api_sha:
-            return api_sha, None
-        return None, error or api_error
-
-    def _check_via_atom(self) -> tuple[str | None, str | None]:
-        try:
-            text = _http_get(FLOWSEAL_ATOM_URL, timeout=15).decode("utf-8", errors="replace")
-        except Exception as exc:
-            return None, _http_error_text(exc, "Проверка стратегий Flowseal (лента коммитов)")
-        match = COMMIT_SHA_RE.search(text)
-        if not match:
-            return None, "в ленте коммитов Flowseal не найден SHA"
-        return match.group(1), None
-
-    def _check_via_api(self) -> tuple[str | None, str | None]:
-        try:
-            payload = json.loads(_http_get(FLOWSEAL_COMMIT_API, timeout=15).decode("utf-8"))
-            sha = (payload or {}).get("sha")
-            if not sha:
-                return None, "GitHub вернул ответ без SHA коммита"
-            return sha, None
-        except Exception as exc:
-            message = _http_error_text(exc, "Проверка стратегий Flowseal")
-            get_error_logger().error("Проверка стратегий Flowseal: %s", exc, exc_info=True)
-            return None, message
+        return FLOWSEAL_COMPAT_COMMIT, None
 
     def has_update(self) -> tuple[bool, str | None, str | None]:
         """(есть ли обновление, sha, ошибка)."""

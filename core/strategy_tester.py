@@ -798,6 +798,22 @@ class StrategyTester:
                 "critical_fail_reason": ""
             }
 
+        # Preflight до остановки рабочей службы: битый BIN не должен ронять обход.
+        try:
+            from core.strategy_payloads import validate_payloads
+
+            validate_payloads(Path(temp_config).read_text(encoding="utf-8"), self.project_root)
+        except Exception as exc:  # noqa: BLE001 - причина уже сформулирована модулем
+            print(f"  ⚠️  Стратегия {strategy_name} пропущена: {exc}")
+            return {
+                "strategy": strategy_name,
+                "mode": mode,
+                "success": False,
+                "error": str(exc),
+                "critical_fail": False,
+                "critical_fail_reason": ""
+            }
+
         # Для DPI режима очищаем ipset
         if mode == "dpi":
             print("  [DPI] Очищаем ipset-all.txt...")

@@ -20,6 +20,7 @@ import contextlib
 import io
 import re
 import subprocess
+import time
 import sys
 import tempfile
 from pathlib import Path
@@ -61,6 +62,8 @@ PLACEHOLDER_FILES = {
     "tlssochi": "files/bin/tls_clienthello_sochi_park.bin",
     "quic4pda": "files/bin/quic_initial_4pda_to.bin",
     "dbankcloud": "files/bin/quic_initial_dbankcloud_ru.bin",
+    "ACTIVE_DISCORD_UDP": "files/bin/ACTIVE_DISCORD_UDP.bin",
+    "ACTIVE_GAME_UDP": "files/bin/ACTIVE_GAME_UDP.bin",
     "quic5ka": "files/bin/quic_initial_5ka_ru.bin",
     "quicrutube": "files/bin/quic_initial_rutube_ru.bin",
     "quicsteam": "files/bin/quic_initial_steamcommunity_com.bin",
@@ -256,10 +259,22 @@ def dry_run(arch: str) -> list[str]:
     def check_args(source: str, args: str) -> None:
         for name, rel in PLACEHOLDER_FILES.items():
             args = args.replace("{" + name + "}", str(REPO_ROOT / rel) if rel else "12")
-        proc = subprocess.run(
-            [str(binary), "--dry-run", "--qnum=200", *args.split()],
-            capture_output=True, text=True, timeout=20,
-        )
+        # SIGTERM (-15) — не вердикт стратегии: остановка службы (stopper.sh
+        # делает killall nfqws) убивает и параллельный dry-run, например во
+        # время работы тестера в интерфейсе. Даём две попытки.
+        for attempt in range(2):
+            try:
+                proc = subprocess.run(
+                    [str(binary), "--dry-run", "--qnum=200", *args.split()],
+                    capture_output=True, text=True, timeout=20,
+                )
+            except subprocess.TimeoutExpired:
+                problems.append(f"{source}: nfqws --dry-run не завершился за 20 с")
+                return
+            if proc.returncode != -15:
+                break
+            if attempt == 0:
+                time.sleep(0.2)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip().splitlines()
             problems.append(f"{source}: nfqws --dry-run код {proc.returncode}: {err[-1] if err else ''}")

@@ -56,8 +56,9 @@
 
 ```bash
 python3 -m compileall -q core ui tools main.py
-bash -n zapret/system/starter.sh zapret/system/stopper.sh installer/install_zapret.sh
+bash -n zapret/system/starter.sh zapret/system/stopper.sh zapret/system/firewall.sh installer/install_zapret.sh
 for f in warp/system/*.sh; do bash -n "$f"; done
+python3 -I core/strategy_payloads.py .                # BIN из config/стратегии раскрываются starter.sh
 bash tools/check_warp_scripts.sh                    # стенд скриптов WARP (в CI — через sudo)
 python3 tools/validate_strategies.py --dry-run     # плейсхолдеры, формат, nfqws --dry-run
 python3 tools/convert_flowseal_strategies.py --check
@@ -118,7 +119,30 @@ CI (`.github/workflows/ci.yml`) выполняет те же шаги: став�
   правило NFQUEUE создаётся без `dport`/`sport` (nftables) и без `-m multiport` (iptables).
 - FWTYPE — единый источник истины `core/platform_info.detect_fwtype()` (nft → `nftables`,
   иначе `iptables`). Правила живут в собственной цепочке `ZAPRET` / таблице `inet zapret`,
-  чужие правила (Docker/VPN/firewalld) не трогаются.
+  чужие правила (Docker/VPN/firewalld) не трогаются. Правила вынесены в
+  `zapret/system/firewall.sh` (`zapret_fw_apply/cleanup/cleanup_other/verify`), его
+  подключают `starter.sh` и `stopper.sh`; порты нормализуются под бэкенд (iptables `:`,
+  nft `-`). Явный выбор пользователя — `/opt/zapret/FWTYPE.user`: starter проверяет
+  совпадение с `FWTYPE` (расхождение = отказ), а старую установку `iptables` без
+  `FWTYPE.user` переводит на nftables. Управление — `core/firewall_settings.py`
+  (`read_state`, транзакционный `apply` с откатом, маркер `/run/zapret/firewall-backend`)
+  и экран `qml/pages/FirewallPage.qml`; обновление и установщик сохраняют `FWTYPE.user`.
+- Защита запуска: `core/strategy_payloads.py` проверяет обязательные BIN из `config.txt`
+  (или стратегии по умолчанию) до остановки службы и правки фаервола — и в GUI
+  (`applyStrategy`), и в тестере (preflight), и в `starter.sh` (`python3 -I … --list`).
+  `starter.sh` при уже работающем nfqws выходит с ошибкой (а не «успешно»), включает
+  `net.netfilter.nf_conntrack_acct=1`, игнорирует `#`-строки и CRLF в config.txt и
+  снимает правила при провале запуска.
+- IPSet: `core/ipset_runtime.py` собирает merged-списки в `/run/zapret-ipset/<uid-hash>`,
+  `starter.sh` подставляет эти пути, поэтому nfqws перечитывает диапазоны сам —
+  сохранение из интерфейса применяется без перезапуска службы.
+- GameFilter: режим в `utils/gamefilter.mode`, порты — `utils/gamefilter.ports.json`
+  (`core/game_filter_settings.py`); без своих портов `core/game_filter_ports.py` отдаёт
+  `1024-65535` для выбранных протоколов. Экран `qml/pages/GameFilterPage.qml` —
+  «без указания портов / с указанием портов».
+- Манифест поставки `core/runtime_resources.py` (обязательные и сохраняемые файлы) —
+  единый источник для `core/file_checker.py`, `tools/build_release.sh` и CI; бэкап
+  установленного менеджера перед обновлением и откат — `core/update_backup.py`.
 - WARP (usque) — независимая от zapret подсистема: `core/warp_manager.py` + `warp/system/*.sh`
   (приложение и установщик ставят их в `/opt/warp`, юнит `/etc/systemd/system/warp.service`),
   состояние — `utils/warp.txt` (enabled/mode/transport/sni/iface/mtu/dns/help_tunnel/lists),
@@ -157,19 +181,24 @@ CI (`.github/workflows/ci.yml`) выполняет те же шаги: став�
   в новом коде не добавлять.
 - Обновление по частям без полного обновления приложения (окно «Обновить Zapret», три
   кнопки — приложение / стратегии / движок): `core/strategies_updater.py` (стратегии и
-  payload'ы из Flowseal) и `core/engine_updater.py` (движок nfqws из ImMALWARE/zapret-linux-easy).
+  payload'ы из Flowseal) и `core/engine_updater.py` (движок nfqws v72.13 из закреплённого коммита апстрима, sha в `PINNED_SHA`).
   Конвертация `.bat` → файл стратегии живёт в `core/flowseal_convert.py` (в релиз попадает
   только `core/`, поэтому `tools/convert_flowseal_strategies.py` — тонкая обёртка для CI).
-  Версия стратегий — SHA коммита Flowseal в `utils/strategies_version.txt` (проверка через
-  Atom-ленту коммитов, без лимита GitHub API); бэкапы перед записью — в
-  `~/.cache/zapret_dpi_manager/`.
-- Источник движка nfqws — предсобранные статические сборки `ImMALWARE/zapret-linux-easy`
-  (`bins/<arch>/nfqws`): бандл `zapret/bins/` держим байт-в-байт равным им (проверено
-  17.11.2026 — v72.12 для x86/x86_64/arm/arm64). bol-van предсобранных linux-бинарников не
-  публикует, а его v72.13 движок не меняет (const/guard-правки, `init.d` и armv7-фикс), поэтому
-  подменять файлы своей сборкой нельзя: кнопка «Обновить движок» сравнивает sha с провайдером и
-  откатит её. Обновление движка = смена провайдера в `core/engine_updater.py` или свой
-  кросс-билд с синхронной сменой источника.
+  Источник стратегий **закреплён** на коммите Flowseal `cf018db` (2026-11-21,
+  `FLOWSEAL_COMPAT_COMMIT`) — последнем, где `.bat` собраны для `winws.exe`. С 2026-11-22
+  Flowseal перешёл на `winws2` + Lua (zapret2: `--lua-init`, `--lua-desync`, `--template`,
+  `--blob`), такие стратегии nfqws не понимает и обновление их пропускает с пояснением.
+  Версия стратегий — SHA этого коммита в `utils/strategies_version.txt`; бэкапы перед
+  записью — в `~/.cache/zapret_dpi_manager/`. Новые стратегии Flowseal (ALT14, YouTube WS/
+  WS2, FAKE TLS AUTO ALT4) в поставку не входят: они существуют только в winws2-формате.
+- Источник движка nfqws — **v72.13** (код bol-van, коммит `87e0586` = тег `v72.13`), сборки
+  из закреплённого коммита апстрима `1121932` (`.../1121932/zapret/bins/<arch>/nfqws`).
+  Бандл `zapret/bins/` держим байт-в-байт равным источнику; sha закреплены в
+  `core/engine_updater.PINNED_SHA` (x86 `24519298…`, x86_64 `f3461596…`, arm `a6281e65…`,
+  arm64 `75fc3d63…`) и проверяются перед установкой — подмена файла или смена источника
+  без обновления sha не пройдёт. Прежний провайдер `ImMALWARE/zapret-linux-easy` отдавал
+  v72.12 и больше не используется. Обновление версии движка = новый коммит-источник +
+  новые `PINNED_SHA` + пересборка архивов; своей сборкой бандл не подменяем.
 - Снапшот `tools/flowseal_src/*.bat` и стратегии `files/strategy/General*` обновляются только
   вместе: скопировать свежие `.bat` из апстрима Flowseal, затем
   `tools/convert_flowseal_strategies.py --write` (иначе шаг CI `--check` расходится).

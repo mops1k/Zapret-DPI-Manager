@@ -17,8 +17,8 @@ main.py/core/ui/files/ico/utils/zapret — каталог tools/ туда не �
   * пути %LISTS%/%BIN% заменяются плейсхолдерами {list_general}/{tlsgoogle}/…,
     которые раскрывает zapret/system/starter.sh;
   * сохраняются доработки менеджера: --ipset={ipset_all_user} рядом с
-    --ipset={ipset_all}, ACTIVE_DISCORD_UDP.bin/ACTIVE_GAME_UDP.bin
-    (их готовит service.bat) маппятся на существующий {dbankcloud};
+    --ipset={ipset_all}, «активные» фейки ACTIVE_DISCORD_UDP.bin/ACTIVE_GAME_UDP.bin
+    (их готовит service.bat) маппятся на {ACTIVE_DISCORD_UDP}/{ACTIVE_GAME_UDP};
   * каждой стратегии добавляются правила обхода Telegram (manager_extra_rules):
     TCP по hostlist {list_telegram}, TCP по ipset {ipset_telegram} и UDP-звонки;
   * проверяется, что не осталось %-путей, кавычек, «^» и неизвестных
@@ -81,13 +81,16 @@ PATH_MAP = {
     '"%BIN%tls_clienthello_5ka_ru.bin"': "{tls5ka}",
     '"%BIN%tls_clienthello_sochi_park.bin"': "{tlssochi}",
     '"%BIN%tls_clienthello_www_sferum_ru.bin"': "{tlssferum}",
-    # service.bat подкладывает «активные» бинарники; в менеджере это {dbankcloud}.
-    '"%BIN%ACTIVE_DISCORD_UDP.bin"': "{dbankcloud}",
-    '"%BIN%ACTIVE_GAME_UDP.bin"': "{dbankcloud}",
+    # service.bat подкладывает «активные» бинарники; менеджер подставляет их
+    # собственными плейсхолдерами (раньше оба вели на {dbankcloud}).
+    '"%BIN%ACTIVE_DISCORD_UDP.bin"': "{ACTIVE_DISCORD_UDP}",
+    '"%BIN%ACTIVE_GAME_UDP.bin"': "{ACTIVE_GAME_UDP}",
 }
 
 # .bin Flowseal, которые нужны стратегиям (скачиваются при обновлении стратегий).
 FLOWSEAL_BIN_FILES = (
+    "ACTIVE_DISCORD_UDP.bin",
+    "ACTIVE_GAME_UDP.bin",
     "quic_initial_4pda_to.bin",
     "quic_initial_5ka_ru.bin",
     "quic_initial_rutube_ru.bin",
@@ -112,6 +115,14 @@ FLOWSEAL_LIST_FILES = (
     "ipset-all.txt",
     "ipset-exclude.txt",
 )
+
+# Последний коммит Flowseal, где стратегии ещё собраны для winws.exe (zapret v1).
+# Начиная с 2026-11-22 .bat переведены на winws2 + Lua (zapret2): у них
+# --lua-init/--lua-desync/--template/--import/--blob, которых nfqws не понимает,
+# поэтому обновление стратегий закреплено на этом коммите, а более новые
+# .bat пропускаются с пояснением.
+FLOWSEAL_COMPAT_COMMIT = "cf018db758623ed1813b9d93a6d7f3bdf01cc2b4"
+FLOWSEAL_COMPAT_DATE = "2026-11-21"
 
 # Доработка менеджера: обход блокировок Telegram. Добавляется каждой стратегии,
 # чтобы Telegram работал при любом выбранном пресете.
@@ -255,12 +266,23 @@ def validate(
     return problems
 
 
+def is_winws2_bat(bat_text: str) -> bool:
+    """Стратегия для winws2/zapret2 (Lua): nfqws такие правила не понимает."""
+    return "winws2.exe" in bat_text or "--lua-desync" in bat_text
+
+
 def convert_bat_text(
     bat_text: str,
     known: set[str] | None = None,
     starter: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """Текст .bat -> (правила, проблемы)."""
+    if is_winws2_bat(bat_text):
+        return [], [
+            "стратегия winws2 (zapret2, Lua) несовместима с nfqws: "
+            f"источник закреплён на Flowseal {FLOWSEAL_COMPAT_COMMIT[:8]} "
+            f"({FLOWSEAL_COMPAT_DATE})"
+        ]
     rules = convert_command(extract_command(bat_text))
     return rules, validate(rules, known=known, starter=starter)
 

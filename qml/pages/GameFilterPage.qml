@@ -16,10 +16,64 @@ Item {
     property string selectedPreset: ""
     property bool loaded: false
 
+    //: Порты GameFilter: свой список или весь диапазон 1024-65535.
+    property bool portsUseCustom: false
+    property string portTcp: ""
+    property string portUdp: ""
+    property bool samePorts: false
+    property string portsError: ""
+
     function reload() {
         page.mode = page.state.mode || "both"
         page.selectedPreset = page.state.activePreset || ""
+        const ports = page.state.ports || {}
+        page.portsUseCustom = page.state.hasCustomPorts === true
+        page.portTcp = ports.tcp || ""
+        page.portUdp = ports.udp || ""
+        page.samePorts = page.portTcp.length > 0 && page.portTcp === page.portUdp
         page.loaded = true
+    }
+
+    //: Проверка портов на клиенте: те же правила, что в core.game_filter_settings.
+    function validatePorts(value) {
+        const text = String(value || "").trim()
+        if (!/^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$/.test(text)) {
+            return "Порты через запятую, диапазон через дефис: 3074,27000-27100"
+        }
+        for (const item of text.split(",")) {
+            const parts = item.split("-").map(Number)
+            if (parts.some(function (n) { return n < 1 || n > 65535 })) {
+                return "Порты должны быть от 1 до 65535"
+            }
+            if (parts.length === 2 && parts[0] > parts[1]) {
+                return "Начало диапазона не должно быть больше конца"
+            }
+        }
+        return ""
+    }
+
+    function applyPorts() {
+        page.portsError = ""
+        if (!page.portsUseCustom) {
+            Backend.saveGameFilterPorts("", "")
+            return
+        }
+        const tcp = page.portTcp.trim()
+        const udp = page.samePorts ? tcp : page.portUdp.trim()
+        const needTcp = page.mode !== "udp"
+        const needUdp = page.mode !== "tcp"
+        const tcpError = needTcp || page.samePorts ? page.validatePorts(tcp) : ""
+        if (tcpError.length > 0) {
+            page.portsError = "TCP: " + tcpError
+            return
+        }
+        const udpError = needUdp ? page.validatePorts(udp) : ""
+        if (udpError.length > 0) {
+            page.portsError = "UDP: " + udpError
+            return
+        }
+        Backend.saveGameFilterPorts(needTcp || page.samePorts ? tcp : "",
+                                    needUdp ? udp : "")
     }
 
     Keys.onEscapePressed: page.back()
@@ -158,6 +212,119 @@ Item {
                         enabled: page.state.enabled === true
                         onClicked: Backend.setGameFilter(true, page.mode)
                     }
+                }
+            }
+        }
+
+        // Порты GameFilter.
+        Card {
+            Layout.fillWidth: true
+            title: "Порты GameFilter"
+            subtitle: "По умолчанию — 1024–65535, либо порты из инструкции к игре"
+
+            ColumnLayout {
+                width: parent.width
+                spacing: Theme.spaces.xs
+
+                MRadioButton {
+                    objectName: "gameFilterDefaultPorts"
+                    text: "Без указания портов — 1024–65535"
+                    checked: !page.portsUseCustom
+                    onClicked: page.portsUseCustom = false
+                }
+
+                MRadioButton {
+                    objectName: "gameFilterCustomPorts"
+                    text: "С указанием портов"
+                    checked: page.portsUseCustom
+                    onClicked: page.portsUseCustom = true
+                }
+            }
+
+            ColumnLayout {
+                width: parent.width
+                visible: page.portsUseCustom
+                spacing: Theme.spaces.xs
+
+                TextField {
+                    id: tcpField
+                    objectName: "gameFilterTcpPorts"
+                    width: parent.width
+                    placeholderText: "TCP: 3074,27000-27100"
+                    text: page.portTcp
+                    selectByMouse: true
+                    color: Theme.colors.on_surface
+                    placeholderTextColor: Theme.colors.on_surface_variant
+                    font.pixelSize: Theme.typeSize("body_large")
+                    onTextEdited: page.portTcp = text
+                    background: Rectangle {
+                        radius: Theme.radii.sm
+                        color: Theme.colors.surface_container_high
+                        border.width: 1
+                        border.color: tcpField.activeFocus ? Theme.colors.primary
+                            : Theme.colors.outline_variant
+                    }
+                }
+
+                TextField {
+                    id: udpField
+                    objectName: "gameFilterUdpPorts"
+                    width: parent.width
+                    visible: !page.samePorts && page.mode !== "tcp"
+                    placeholderText: "UDP: 3074,27000-27100"
+                    text: page.samePorts ? page.portTcp : page.portUdp
+                    selectByMouse: true
+                    color: Theme.colors.on_surface
+                    placeholderTextColor: Theme.colors.on_surface_variant
+                    font.pixelSize: Theme.typeSize("body_large")
+                    onTextEdited: page.portUdp = text
+                    background: Rectangle {
+                        radius: Theme.radii.sm
+                        color: Theme.colors.surface_container_high
+                        border.width: 1
+                        border.color: udpField.activeFocus ? Theme.colors.primary
+                            : Theme.colors.outline_variant
+                    }
+                }
+
+                MCheckBox {
+                    objectName: "gameFilterSamePorts"
+                    text: "Одинаковые порты для TCP и UDP"
+                    checked: page.samePorts
+                    onClicked: page.samePorts = !page.samePorts
+                }
+
+                Text {
+                    width: parent.width
+                    visible: page.portsError.length > 0
+                    text: page.portsError
+                    color: Theme.colors.error
+                    font.pixelSize: Theme.typeSize("body_small")
+                    wrapMode: Text.WordWrap
+                }
+            }
+
+            RowLayout {
+                width: parent.width
+                spacing: Theme.spaces.sm
+
+                MButton {
+                    id: applyPortsButton
+                    objectName: "gameFilterApplyPorts"
+                    text: "Применить порты"
+                    variant: "tonal"
+                    enabled: Backend.gameFilterState.enabled === true
+                    onClicked: page.applyPorts()
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    text: Backend.gameFilterState.enabled === true
+                        ? "Служба будет перезапущена."
+                        : "Включите GameFilter, чтобы порты применялись."
+                    color: Theme.colors.on_surface_variant
+                    font.pixelSize: Theme.typeSize("body_small")
+                    wrapMode: Text.WordWrap
                 }
             }
         }

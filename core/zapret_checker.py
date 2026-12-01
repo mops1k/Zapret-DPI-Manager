@@ -89,6 +89,18 @@ class ZapretChecker:
 
         return zapret_dir_exists and service_exists
 
+    def requires_firewall_helper(self):
+        """Нужен ли /opt/zapret/firewall.sh: его подключает только новый starter.sh.
+
+        На старых установках файла нет, и проверка не должна считать их сломанными.
+        """
+        try:
+            with open(os.path.join(self.zapret_dir, "starter.sh"), encoding="utf-8",
+                      errors="replace") as stream:
+                return "firewall.sh" in stream.read()
+        except OSError:
+            return False
+
     def check_zapret_files(self):
         """Проверяет наличие всех обязательных файлов в /opt/zapret"""
         self.log_debug("Проверка наличия всех необходимых файлов zapret...")
@@ -99,7 +111,11 @@ class ZapretChecker:
 
         missing_files = []
 
-        for file_name in self.required_files:
+        required = list(self.required_files)
+        if self.requires_firewall_helper():
+            required.append("firewall.sh")
+
+        for file_name in required:
             file_path = os.path.join(self.zapret_dir, file_name)
 
             if not os.path.exists(file_path):

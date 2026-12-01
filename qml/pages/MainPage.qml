@@ -13,6 +13,7 @@ Item {
     signal openIpset()
     signal openConnectionCheck()
     signal openDns()
+    signal openFirewall()
     signal openGameFilter()
     signal openUpdate()
     signal openUnlock()
@@ -30,6 +31,7 @@ Item {
         { key: "hostlist", label: "Настройки Hostlist", icon: "../icons/hostlist.svg" },
         { key: "ipset", label: "Настройки IPSet", icon: "../icons/ipset.svg" },
         { key: "dns", label: "Настройки DNS", icon: "../icons/dns.svg" },
+        { key: "firewall", label: "Настройка Firewall", icon: "../icons/settings.svg" },
         { key: "unlock", label: "Разблокировать сервисы", icon: "../icons/unlock.svg" },
         { key: "update", label: "Обновить Zapret", icon: "../icons/update.svg" },
         { key: "forget", label: "Забыть пароль sudo", icon: "../icons/password.svg" },
@@ -83,6 +85,9 @@ Item {
             return
         case "dns":
             page.openDns()
+            return
+        case "firewall":
+            page.openFirewall()
             return
         case "update":
             page.openUpdate()

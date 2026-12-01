@@ -45,6 +45,7 @@ ApplicationWindow {
             onOpenIpset: stack.push(ipsetComponent)
             onOpenConnectionCheck: stack.push(checkComponent)
             onOpenDns: stack.push(dnsComponent)
+            onOpenFirewall: stack.push(firewallComponent)
             onOpenGameFilter: stack.push(gameFilterComponent)
             onOpenUpdate: stack.push(updateComponent)
             onOpenUnlock: stack.push(unlockComponent)
@@ -364,6 +365,14 @@ ApplicationWindow {
         id: systemCheckComponent
 
         SystemCheckPage {
+            onBack: stack.pop()
+        }
+    }
+
+    Component {
+        id: firewallComponent
+
+        FirewallPage {
             onBack: stack.pop()
         }
     }

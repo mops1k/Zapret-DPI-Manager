@@ -52,69 +52,13 @@ class ZapretFileChecker:
         self.home_dir = Path.home()
         self.manager_dir = self.home_dir / "Zapret_DPI_Manager"
 
-        # Список обязательных файлов и папок для проверки
-        self.required_files = [
-            # Основные исполняемые файлы
-            self.manager_dir / "main.py",
-            self.manager_dir / "core" / "manager_config.py",
-            self.manager_dir / "core" / "service_manager.py",
-            self.manager_dir / "core" / "zapret_checker.py",
-            self.manager_dir / "core" / "dependency_checker.py",
+        # Единый манифест поставки (core/runtime_resources.py): тот же список
+        # используют сборка и CI. Пользовательские файлы (*_user.txt, выбор
+        # стратегии, отчёты) в него не входят.
+        from core.runtime_resources import REQUIRED_APP_FILES, REQUIRED_DIRS
 
-            # Интерфейс Qt Quick и диалоговый порт
-            self.manager_dir / "qmlui" / "app.py",
-            self.manager_dir / "qmlui" / "backend.py",
-            self.manager_dir / "qmlui" / "theme.py",
-            self.manager_dir / "qml" / "main.qml",
-            self.manager_dir / "core" / "askpass.py",
-            self.manager_dir / "core" / "sudo_helper.py",
-            self.manager_dir / "core" / "dialog_port.py",
-
-
-            # Базовые списки: их отсутствие — повреждение установки.
-            # Пользовательские *_user.txt необязательны: их нет в архиве обновления.
-            self.manager_dir / "files" / "lists" / "gw.txt",
-            self.manager_dir / "files" / "lists" / "ipset-all.txt",
-            self.manager_dir / "files" / "lists" / "ipset-exclude.txt",
-            self.manager_dir / "files" / "lists" / "ipset-telegram.txt",
-            self.manager_dir / "files" / "lists" / "ipset-warp.txt",
-            self.manager_dir / "files" / "lists" / "list-exclude.txt",
-            self.manager_dir / "files" / "lists" / "list-general.txt",
-            self.manager_dir / "files" / "lists" / "list-google.txt",
-            self.manager_dir / "files" / "lists" / "list-telegram.txt",
-            self.manager_dir / "files" / "lists" / "other.txt",
-
-            # Файлы конфигурации (name_strategy.txt создаётся в рантайме — не обязателен)
-            self.manager_dir / "utils" / "chosen_strategies.txt",
-
-            # Иконка
-            self.manager_dir / "ico" / "zapret.png",
-        ]
-
-        # Проверяемые папки
-        self.required_dirs = [
-            self.manager_dir / "files" / "bin",
-            self.manager_dir / "files" / "lists",
-            self.manager_dir / "files" / "strategy",
-            self.manager_dir / "core",
-            self.manager_dir / "qml" / "pages",
-            self.manager_dir / "ico",
-            self.manager_dir / "utils",
-        ]
-
-        # Минимальное количество файлов в папках (соответствует составу релиза;
-        # завышенные пороги приводили к бесконечному «восстановлению»).
-        # files/lists: 10 базовых списков; *_user.txt — пользовательские данные,
-        # их нет в архиве обновления (ManagerUpdater.exclude_from_update).
-        self.min_files_in_dir = {
-            self.manager_dir / "files" / "bin": 9,
-            self.manager_dir / "files" / "lists": 10,
-            self.manager_dir / "files" / "strategy": 22,
-            self.manager_dir / "core": 20,
-            self.manager_dir / "ico": 1,
-            self.manager_dir / "utils": 3,
-            self.manager_dir / "qml" / "pages": 13,
-        }
+        self.required_files = [self.manager_dir / name for name in REQUIRED_APP_FILES]
+        self.required_dirs = [self.manager_dir / name for name in REQUIRED_DIRS]
 
     def log_debug(self, message):
         """Добавляет сообщение в лог дебага"""
@@ -191,32 +135,14 @@ class ZapretFileChecker:
             else:
                 self.log_debug(f"✓ Файл присутствует: {file_path}")
 
-        # Проверяем папки и минимальное количество файлов в них
+        # Проверяем папки: состав файлов уже проверен по манифесту выше.
         self.update_progress("Проверка папок...", 30)
         for dir_path in self.required_dirs:
-            if not dir_path.exists():
+            if not dir_path.is_dir():
                 missing_dirs.append(str(dir_path))
                 self.log_debug(f"✗ Отсутствует папка: {dir_path}")
             else:
-                # Проверяем минимальное количество файлов если задано
-                if dir_path in self.min_files_in_dir:
-                    file_count = sum(1 for _ in dir_path.iterdir() if _.is_file())
-                    min_required = self.min_files_in_dir[dir_path]
-                    if file_count < min_required:
-                        missing_dirs.append(str(dir_path))
-                        self.log_debug(f"✗ В папке недостаточно файлов: {dir_path} ({file_count} из {min_required})")
-                    else:
-                        self.log_debug(f"✓ Папка в порядке: {dir_path} ({file_count} файлов)")
-                else:
-                    self.log_debug(f"✓ Папка присутствует: {dir_path}")
-
-        # Проверяем главный скрипт
-        main_script = self.manager_dir / "main.py"
-        if not main_script.exists():
-            missing_files.append(str(main_script))
-            self.log_debug("✗ Главный скрипт main.py отсутствует")
-        else:
-            self.log_debug("✓ Главный скрипт main.py присутствует")
+                self.log_debug(f"✓ Папка присутствует: {dir_path}")
 
         return missing_files, missing_dirs
     def download_archive(self, temp_dir):

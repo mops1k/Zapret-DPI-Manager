@@ -71,12 +71,43 @@ class ZapretUpdater(BaseUpdater):
             'stderr': stderr,
         }
 
+    def snapshot_fwtype(self, password):
+        """Запоминает действующий FWTYPE и явный выбор пользователя (FWTYPE.user).
+
+        Обновление не должно менять выбранный способ подключения правил:
+        иначе после каждого обновления возвращался бы iptables/умолчание.
+        """
+        self._saved_fwtype = None
+        self._saved_fwtype_explicit = False
+        result = self.run_with_sudo(
+            ['bash', '-c',
+             'if [ -f /opt/zapret/FWTYPE ]; then cat /opt/zapret/FWTYPE; else exit 3; fi'],
+            password, "Сохранение выбора фаервола...",
+        )
+        if not result or result['returncode'] not in (0, 3):
+            print("Не удалось прочитать FWTYPE — используется значение по умолчанию")
+            return
+        if result['returncode'] == 0:
+            value = (result.get('stdout') or '').strip()
+            if value in ('nftables', 'iptables'):
+                self._saved_fwtype = value
+        choice = self.run_with_sudo(
+            ['bash', '-c',
+             'if [ -f /opt/zapret/FWTYPE.user ]; then cat /opt/zapret/FWTYPE.user; else exit 3; fi'],
+            password, "Сохранение выбранного фаервола...",
+        )
+        if choice and choice['returncode'] == 0:
+            explicit = (choice.get('stdout') or '').strip()
+            self._saved_fwtype_explicit = explicit in ('nftables', 'iptables')
+
     def stop_and_remove_zapret(self, password, progress_callback=None):
         """Останавливает и удаляет старую версию zapret.
 
         Возвращает False, если не выполнен критичный шаг (unit, /opt/zapret,
         снятие защиты SteamOS) — тогда вызывающий код обязан прервать обновление.
         """
+        # Выбор фаервола читается до удаления каталога и восстанавливается ниже.
+        self.snapshot_fwtype(password)
         commands = [
             (['systemctl', 'stop', 'zapret'], "Остановка службы zapret", False),
             (['systemctl', 'disable', 'zapret'], "Отключение автозапуска", False),
@@ -204,9 +235,13 @@ class ZapretUpdater(BaseUpdater):
             if progress_callback:
                 progress_callback("Копирование файлов системы...", 60)
 
-            required_system_files = {"FWTYPE", "starter.sh", "stopper.sh"}
+            required_system_files = {"starter.sh", "stopper.sh"}
             failed_required = []
             for item in os.listdir(system_dir):
+                # FWTYPE/FWTYPE.user пишутся отдельно: выбор пользователя не
+                # должен перезаписываться значением по умолчанию из поставки.
+                if item in ('FWTYPE', 'FWTYPE.user'):
+                    continue
                 src = os.path.join(system_dir, item)
                 dst = os.path.join('/opt/zapret', item)
 
@@ -293,8 +328,10 @@ class ZapretUpdater(BaseUpdater):
                 get_error_logger().error("Не удалось chmod +x /opt/zapret/nfqws")
                 return False
 
-            # Единый источник истины: FWTYPE определяется по доступным бинарникам.
-            fwtype = detect_fwtype()
+            # Сохранённый выбор пользователя важнее умолчания; для новой
+            # установки берём detect_fwtype() (nftables, если есть nft).
+            fwtype = getattr(self, '_saved_fwtype', None) or detect_fwtype()
+            explicit = getattr(self, '_saved_fwtype_explicit', False)
             local_fwtype = os.path.join(tempfile.gettempdir(), "zapret_fwtype")
             with open(local_fwtype, "w", encoding="utf-8") as fh:
                 fh.write(fwtype + "\n")
@@ -305,6 +342,19 @@ class ZapretUpdater(BaseUpdater):
             )
             if not result or result['returncode'] != 0:
                 get_error_logger().error("Не удалось записать /opt/zapret/FWTYPE (%s)", fwtype)
+                return False
+            if explicit:
+                result = self.run_with_sudo(
+                    ['cp', '/opt/zapret/FWTYPE', '/opt/zapret/FWTYPE.user'],
+                    password, "Сохранение выбранного фаервола...",
+                )
+            else:
+                result = self.run_with_sudo(
+                    ['rm', '-f', '/opt/zapret/FWTYPE.user'],
+                    password, "Сброс явного выбора фаервола...",
+                )
+            if not result or result['returncode'] != 0:
+                get_error_logger().error("Не удалось сохранить выбор фаервола (FWTYPE.user)")
                 return False
 
             self.run_with_sudo(['chmod', '-R', 'o+r', '/opt/zapret/'], password)

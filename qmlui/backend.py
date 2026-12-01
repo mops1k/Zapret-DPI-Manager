@@ -575,6 +575,23 @@ def read_ipset_state() -> dict:
     }
 
 
+def rebuild_ipset_runtime() -> tuple[bool, str]:
+    """Пересобирает постоянные merged-списки IPSet (nfqws перечитает их сам)."""
+    from core.sudo_helper import run_sudo, sudo_available
+
+    script = MANAGER_DIR / "core" / "ipset_runtime.py"
+    if not script.is_file():
+        return False, "модуль ipset_runtime.py не найден"
+    if not sudo_available():
+        return False, "для обновления списков нужен sudo"
+    code, out, err = run_sudo(
+        ["python3", "-I", str(script), str(MANAGER_DIR)], timeout=60
+    )
+    if code != 0:
+        return False, (err or out or "не удалось пересобрать списки").strip()
+    return True, (out or "").strip()
+
+
 def save_ipset(values: dict) -> tuple[bool, str, str]:
     """Сохраняет пользовательские диапазоны в ipset-*_user.txt."""
     errors: list[str] = []
@@ -607,8 +624,11 @@ def save_ipset(values: dict) -> tuple[bool, str, str]:
         return len([line for line in text.splitlines()
                     if line.strip() and not line.strip().startswith("#")])
 
+    applied, apply_message = rebuild_ipset_runtime()
+    suffix = ("; применено без перезапуска" if applied
+              else f"; применится при следующем запуске ({apply_message})")
     return True, (f"Сохранено: заблокированные {count(blocked)}, исключения {count(unblocked)}, "
-                  f"Telegram {count(telegram)}"), "success"
+                  f"Telegram {count(telegram)}{suffix}"), "success" if applied else "warning"
 
 
 def apply_ipset_filter(mode: str) -> tuple[bool, str, str]:
@@ -640,10 +660,10 @@ def apply_ipset_filter(mode: str) -> tuple[bool, str, str]:
         IPSET_ALL.write_text(_read_text(IPSET_ALL_UTILS), encoding="utf-8")
         message = "Режим «loaded» применён"
 
-    ok, restart_message = ServiceManager().restart_service()
-    if ok:
-        return True, message + ", служба перезапущена", "success"
-    return False, message + ", но служба не перезапущена: " + _shorten(restart_message, 200), "warning"
+    applied, apply_message = rebuild_ipset_runtime()
+    if applied:
+        return True, message + ", применено без перезапуска", "success"
+    return False, message + ", но списки не пересобраны: " + _shorten(apply_message, 200), "warning"
 
 
 DNS_STATE_EMPTY = {"connection": "", "device": "", "servers": [], "raw": "", "resolv": ""}
@@ -833,6 +853,17 @@ def read_gamefilter_state() -> dict:
         active = get_active_preset_id() or ""
     except Exception:  # noqa: BLE001
         active = ""
+    try:
+        from core.game_filter_settings import (
+            DEFAULT_GAME_FILTER_TCP_PORTS, DEFAULT_GAME_FILTER_UDP_PORTS,
+            read_game_filter_custom_ports,
+        )
+
+        custom_ports = read_game_filter_custom_ports()
+    except Exception:  # noqa: BLE001
+        custom_ports = None
+        DEFAULT_GAME_FILTER_TCP_PORTS = "1024-65535"
+        DEFAULT_GAME_FILTER_UDP_PORTS = "1024-65535"
     presets = [{
         "id": preset_id,
         "name": preset["name"],
@@ -844,6 +875,10 @@ def read_gamefilter_state() -> dict:
         "mode": mode,
         "activePreset": active,
         "presets": presets,
+        "ports": custom_ports or {},
+        "hasCustomPorts": custom_ports is not None,
+        "portsDefaultTcp": DEFAULT_GAME_FILTER_TCP_PORTS,
+        "portsDefaultUdp": DEFAULT_GAME_FILTER_UDP_PORTS,
     }
 
 
@@ -869,6 +904,39 @@ def set_gamefilter(enabled: bool, mode: str) -> tuple[bool, str, str]:
             message = "GameFilter выключен"
     except OSError as exc:
         return False, f"Не удалось изменить состояние GameFilter: {exc}", "error"
+
+    ok, restart_message = ServiceManager().restart_service()
+    if ok:
+        return True, message + ", служба перезапущена", "success"
+    return False, message + ", но служба не перезапущена: " + _shorten(restart_message, 200), "warning"
+
+
+def save_game_filter_ports(tcp: str, udp: str, mode: str | None = None) -> tuple[bool, str, str]:
+    """Сохраняет пользовательские порты GameFilter (или сбрасывает на 1024-65535).
+
+    Пустые значения означают «без указания портов»: файл удаляется, а starter
+    подставит весь диапазон 1024-65535 для выбранных протоколов.
+    """
+    from core.game_filter_settings import (
+        read_game_filter_protocol_mode,
+        validate_game_filter_custom_ports,
+        write_game_filter_custom_ports,
+    )
+    from core.service_manager import ServiceManager
+
+    effective_mode = mode or read_game_filter_protocol_mode()
+    tcp, udp = str(tcp or "").strip(), str(udp or "").strip()
+    try:
+        if not tcp and not udp:
+            write_game_filter_custom_ports(None)
+            message = "Порты GameFilter сброшены на 1024-65535"
+        else:
+            values = {"tcp": tcp, "udp": udp}
+            custom = validate_game_filter_custom_ports(effective_mode, values)
+            write_game_filter_custom_ports(custom)
+            message = f"Порты GameFilter сохранены ({effective_mode.upper()})"
+    except (ValueError, OSError) as exc:
+        return False, f"Порты не сохранены: {exc}", "error"
 
     ok, restart_message = ServiceManager().restart_service()
     if ok:
@@ -1179,11 +1247,15 @@ def run_update(kind: str, log) -> tuple[bool, str, str, bool]:
         from core.strategies_updater import FlowsealStrategiesUpdater
 
         updater = FlowsealStrategiesUpdater(progress_callback=lambda text, *a: log(str(text)))
-        result = updater.update(apply=True)
-        if isinstance(result, dict) and result.get("updated"):
+        result = updater.update(apply=True) or {}
+        problems = result.get("errors") or []
+        if problems:
+            return False, "Обновление стратегий не удалось: " + "; ".join(map(str, problems)), "error", False
+        if result.get("applied"):
+            lines = FlowsealStrategiesUpdater.format_report(result)
+            log("\n".join(lines))
             return True, "Стратегии обновлены из Flowseal", "success", False
-        detail = (result or {}).get("message") if isinstance(result, dict) else ""
-        return True, detail or "Стратегии уже актуальны", "success", False
+        return True, "Стратегии уже актуальны", "success", False
 
     if kind == "engine":
         from core.engine_updater import NfqwsUpdater
@@ -1535,6 +1607,8 @@ class Backend(QObject):
     updateLogChanged = Signal()
     updateStateChanged = Signal()
     ipsetChanged = Signal()
+    firewallChanged = Signal()
+    firewallBusyChanged = Signal()
     checkLogChanged = Signal()
     checkStateChanged = Signal()
     testerLogChanged = Signal()
@@ -1562,6 +1636,8 @@ class Backend(QObject):
     _hostlistSaved = Signal(bool, str, str)
     _ipsetReady = Signal("QVariantMap")
     _ipsetSaved = Signal(bool, str, str)
+    _firewallReady = Signal("QVariantMap")
+    _firewallSaved = Signal(bool, str, str)
     _checkLineReady = Signal(str, str)
     _checkFinished = Signal("QVariantMap")
     _dnsReady = Signal("QVariantMap")
@@ -1633,6 +1709,8 @@ class Backend(QObject):
         self._gamefilter_busy = False
         self._ipset: dict = {}
         self._ipset_busy = False
+        self._firewall: dict = {}
+        self._firewall_busy = False
         self._check_log: list[dict] = []
         self._check_running = False
         self._check_summary = ""
@@ -1705,6 +1783,8 @@ class Backend(QObject):
         self._startupUpdateReady.connect(self._apply_startup_update)
         self._ipsetReady.connect(self._apply_ipset)
         self._ipsetSaved.connect(self._apply_ipset_saved)
+        self._firewallReady.connect(self._apply_firewall)
+        self._firewallSaved.connect(self._apply_firewall_saved)
         self._checkLineReady.connect(self._apply_check_line)
         self._checkFinished.connect(self._apply_check_finished)
         self._testerLineReady.connect(self._apply_tester_line)
@@ -2058,6 +2138,14 @@ class Backend(QObject):
     def ipsetState(self) -> dict:
         return self._ipset
 
+    @Property("QVariantMap", notify=firewallChanged)
+    def firewallInfo(self) -> dict:
+        return self._firewall
+
+    @Property(bool, notify=firewallBusyChanged)
+    def firewallBusy(self) -> bool:
+        return self._firewall_busy
+
     @Property("QVariantMap", notify=dnsChanged)
     def dnsState(self) -> dict:
         return self._dns
@@ -2114,6 +2202,22 @@ class Backend(QObject):
             return
         self._gamefilter_busy = True
         self._spawn(self._gamefilter_worker, bool(enabled), str(mode or "both"))
+
+    @Slot(str, str)
+    def saveGameFilterPorts(self, tcp: str, udp: str) -> None:
+        if self._gamefilter_busy:
+            return
+        self._gamefilter_busy = True
+        self._spawn(self._gamefilter_ports_worker, str(tcp or ""), str(udp or ""))
+
+    def _gamefilter_ports_worker(self, tcp: str, udp: str) -> None:
+        try:
+            ok, message, kind = save_game_filter_ports(tcp, udp)
+        except Exception as exc:  # noqa: BLE001
+            self._log.exception("Ошибка сохранения портов GameFilter")
+            ok, message, kind = False, f"Не удалось сохранить порты: {exc}", "error"
+        self._gamefilter_busy = False
+        self._gameFilterSaved.emit(ok, message, kind)
 
     @Slot(str)
     def applyGamePreset(self, preset_id: str) -> None:
@@ -2617,6 +2721,49 @@ class Backend(QObject):
     def refreshIpset(self) -> None:
         self._spawn(lambda: self._ipsetReady.emit(read_ipset_state()))
 
+    @Slot()
+    def refreshFirewall(self) -> None:
+        self._spawn(self._read_firewall_worker)
+
+    @Slot(str)
+    def applyFirewall(self, backend: str) -> None:
+        if self._firewall_busy:
+            return
+        self._firewall_busy = True
+        self.firewallBusyChanged.emit()
+        self._spawn(self._apply_firewall_worker, str(backend))
+
+    def _read_firewall_worker(self) -> None:
+        try:
+            from core.firewall_settings import FirewallSettings
+
+            payload = FirewallSettings().read_state()
+        except Exception as exc:  # noqa: BLE001
+            self._log.exception("Ошибка чтения состояния фаервола")
+            payload = {"error": str(exc)}
+        self._firewallReady.emit(payload)
+
+    def _apply_firewall_worker(self, backend: str) -> None:
+        try:
+            from core.firewall_settings import FirewallSettings
+
+            ok, message, payload = FirewallSettings().apply(backend)
+            kind = "success" if ok else "error"
+        except Exception as exc:  # noqa: BLE001
+            self._log.exception("Ошибка переключения фаервола")
+            ok, message, kind, payload = False, f"Не удалось переключить фаервол: {exc}", "error", {}
+        self._firewall_busy = False
+        self.firewallBusyChanged.emit()
+        self._firewallReady.emit(payload or {})
+        self._firewallSaved.emit(ok, message, kind)
+
+    def _apply_firewall(self, payload) -> None:
+        self._firewall = dict(payload)
+        self.firewallChanged.emit()
+
+    def _apply_firewall_saved(self, ok: bool, message: str, kind: str) -> None:
+        self._set_message(message, kind)
+
     @Slot("QVariantMap")
     def saveIpset(self, values) -> None:
         if self._ipset_busy:
@@ -2960,6 +3107,14 @@ class Backend(QObject):
             return False, "Для применения стратегии требуется sudo (нет askpass-хелпера)", "error"
 
         content = strategy_file.read_text(encoding="utf-8").strip()
+        if content:
+            # Битый/отсутствующий BIN не должен останавливать работающую службу.
+            try:
+                from core.strategy_payloads import PayloadError, validate_payloads
+
+                validate_payloads(content, MANAGER_DIR)
+            except (PayloadError, OSError) as exc:
+                return False, f"Стратегия «{name}» не применена: {exc}", "error"
         NAME_FILE.parent.mkdir(parents=True, exist_ok=True)
         if not content:
             NAME_FILE.write_text("", encoding="utf-8")

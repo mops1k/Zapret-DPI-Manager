@@ -694,6 +694,28 @@ def _run_selftest(app, engine, backend, theme, log) -> int:
         wait(500)
         checks.append(("возврат с DNS", window.property("pageDepth") == 1))
 
+        # Firewall: пункт меню после DNS (10-й пункт настроек).
+        QTest.keyClick(window, Qt.Key_Up)      # «Сменить» -> кнопка WARP
+        QTest.keyClick(window, Qt.Key_Up)      # -> автозапуск
+        QTest.keyClick(window, Qt.Key_Up)      # -> панель
+        QTest.keyClick(window, Qt.Key_Right)
+        QTest.keyClick(window, Qt.Key_Right)   # -> настройки
+        QTest.keyClick(window, Qt.Key_Space)
+        wait(300)
+        for _ in range(5):                     # до «Настройка Firewall»
+            QTest.keyClick(window, Qt.Key_Down)
+        QTest.keyClick(window, Qt.Key_Space)
+        wait(900)
+        checks.append(("экран Firewall открыт",
+                       focus_icon().endswith("back.svg")
+                       and window.property("pageDepth") == 2))
+        firewall = dict(backend.firewallInfo)
+        checks.append(("данные Firewall загружены",
+                       "configured" in firewall or "installed" in firewall))
+        QTest.keyClick(window, Qt.Key_Escape)
+        wait(500)
+        checks.append(("возврат с Firewall", window.property("pageDepth") == 1))
+
         # GameFilter: кнопка на панели.
         QTest.keyClick(window, Qt.Key_Up)      # «Сменить» -> кнопка WARP
         QTest.keyClick(window, Qt.Key_Up)      # -> автозапуск
@@ -708,6 +730,9 @@ def _run_selftest(app, engine, backend, theme, log) -> int:
         checks.append(("данные GameFilter загружены",
                        len(gamefilter.get("presets") or []) > 0
                        and "enabled" in gamefilter))
+        checks.append(("порты GameFilter доступны",
+                       "portsDefaultTcp" in gamefilter
+                       and "hasCustomPorts" in gamefilter))
         QTest.keyClick(window, Qt.Key_Escape)
         wait(500)
         checks.append(("возврат с GameFilter", window.property("pageDepth") == 1))

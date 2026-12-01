@@ -21,23 +21,25 @@ if [ -f /opt/zapret/FWTYPE ]; then
         echo "Error: invalid value in file FWTYPE."
         exit 1
     fi
+    if [ -e /opt/zapret/FWTYPE.user ]; then
+        user_fwtype=$(tr -d ' \t\r\n' < /opt/zapret/FWTYPE.user 2>/dev/null || true)
+        if [ "$user_fwtype" != "$FWTYPE" ]; then
+            echo "Error: FWTYPE.user ($user_fwtype) не совпадает с FWTYPE ($FWTYPE)." >&2
+            exit 1
+        fi
+    fi
     echo "FWTYPE=$FWTYPE" 2>/dev/null
 else
     echo "Error: File /opt/zapret/FWTYPE not found."
     exit 1
 fi
 
-if [ "$FWTYPE" = "iptables" ]; then
-    # Убираем только свою цепочку и её jump'ы, включая ip6tables.
-    for tool in iptables ip6tables; do
-        "$tool" -t mangle -D PREROUTING -j ZAPRET 2>/dev/null || true
-        "$tool" -t mangle -D POSTROUTING -j ZAPRET 2>/dev/null || true
-        "$tool" -t mangle -F ZAPRET 2>/dev/null || true
-        "$tool" -t mangle -X ZAPRET 2>/dev/null || true
-    done
-elif [ "$FWTYPE" = "nftables" ]; then
-    nft flush table inet zapret 2>/dev/null || true
-    nft delete table inet zapret 2>/dev/null || true
+# Общий helper (zapret/system/firewall.sh): снимает только наши правила.
+# shellcheck source=/dev/null
+source "$(dirname "${BASH_SOURCE[0]}")/firewall.sh" || exit 1
+if ! zapret_fw_cleanup; then
+    echo "Error: не удалось снять правила $FWTYPE." >&2
+    exit 1
 fi
 
 # Возвращаем прежнее значение sysctl, сохранённое starter.sh.

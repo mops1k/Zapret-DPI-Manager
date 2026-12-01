@@ -124,13 +124,26 @@ class ManagerUpdater(BaseUpdater):
         extra_exclude_prefixes=None,
     ):
         """Накатывает файлы менеджера из уже распакованной директории (без скачивания)."""
+        backup = None
         try:
+            from pathlib import Path as _Path
+
+            from core.update_backup import backup_manager, restore_manager
+
+            cache = _Path.home() / ".cache" / "zapret_dpi_manager"
+            if progress_callback:
+                progress_callback("Резервная копия менеджера...", 65)
+            backup = backup_manager(_Path(self.manager_dir), cache)
+            print(f"Резервная копия менеджера: {backup or 'не создана'}")
+
             print(f"Накат менеджера из: {update_root}")
             if progress_callback:
                 progress_callback("Применение обновления менеджера...", 70)
             if not self.copy_with_exclusions(
                 update_root, self.manager_dir, progress_callback, extra_exclude_prefixes
             ):
+                if backup is not None and restore_manager(_Path(self.manager_dir), backup):
+                    print("Обновление не удалось: восстанавлен прежний менеджер")
                 return False
             self.apply_execute_bits_to_py_files(progress_callback)
             if progress_callback:
@@ -140,6 +153,13 @@ class ManagerUpdater(BaseUpdater):
             print(f"Ошибка наката менеджера: {e}")
             import traceback
             traceback.print_exc()
+            if backup is not None:
+                from pathlib import Path as _Path
+
+                from core.update_backup import restore_manager
+
+                if restore_manager(_Path(self.manager_dir), backup):
+                    print("Ошибка обновления: восстанавлен прежний менеджер")
             return False
 
     def restart_manager(self):

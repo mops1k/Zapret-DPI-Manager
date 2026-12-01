@@ -81,13 +81,30 @@ echo "Using Zapret DPI Manager installation for user: $DETECTED_USER"
 echo "Home directory: $CURRENT_HOME"
 echo "Config file: $CONFIG_FILE"
 
-if pidof /opt/zapret/nfqws > /dev/null 2>&1; then
-    echo "nfqws is already running."
-    exit 0
+# Проверка BIN до остановки службы/правки фаервола: битый фейк — это отказ
+# запуска с понятным сообщением, а не «мёртвая» служба с потерянными правилами.
+PAYLOAD_CHECKER="$CURRENT_HOME/Zapret_DPI_Manager/core/strategy_payloads.py"
+REQUIRED_PAYLOADS=""
+if [ -f "$PAYLOAD_CHECKER" ]; then
+    if ! REQUIRED_PAYLOADS=$(python3 -I "$PAYLOAD_CHECKER" "$CURRENT_HOME/Zapret_DPI_Manager" --list); then
+        echo "Error: проверка обязательных BIN не пройдена; nfqws не запущен." >&2
+        exit 1
+    fi
+else
+    echo "Warning: core/strategy_payloads.py не найден — проверка BIN пропущена." >&2
 fi
 
-if [ -f /opt/zapret/FWTYPE ]; then
-    content=$(cat /opt/zapret/FWTYPE)
+if pidof /opt/zapret/nfqws > /dev/null 2>&1; then
+    # Повторный запуск при живом nfqws стирает правила и оставляет старый
+    # процесс: лучше явная ошибка, чем «работающая» служба без обхода.
+    echo "Error: nfqws уже запущен; повторный запуск изменит правила. Используйте restart." >&2
+    exit 1
+fi
+
+FWTYPE_FILE="/opt/zapret/FWTYPE"
+FWTYPE_USER_FILE="/opt/zapret/FWTYPE.user"
+if [ -f "$FWTYPE_FILE" ]; then
+    content=$(cat "$FWTYPE_FILE")
     if [ "$content" = "iptables" ]; then
         FWTYPE=iptables
     elif [ "$content" = "nftables" ]; then
@@ -95,6 +112,26 @@ if [ -f /opt/zapret/FWTYPE ]; then
     else
         echo "Error: invalid value in file FWTYPE."
         exit 1
+    fi
+    # Явный выбор пользователя (FWTYPE.user) должен совпадать с действующим:
+    # расхождение означает рассинхронизацию настроек, а не повод гадать.
+    if [ -e "$FWTYPE_USER_FILE" ]; then
+        user_fwtype=$(cat "$FWTYPE_USER_FILE" 2>/dev/null | tr -d ' \t\r\n' || true)
+        if [ "$user_fwtype" != "$FWTYPE" ]; then
+            echo "Error: FWTYPE.user ($user_fwtype) не совпадает с FWTYPE ($FWTYPE)." >&2
+            exit 1
+        fi
+    elif [ "$FWTYPE" = "iptables" ] && command -v nft >/dev/null 2>&1; then
+        # Старая установка без явного выбора: переводим умолчание на nftables.
+        fwtype_tmp=$(mktemp "$(dirname "$FWTYPE_FILE")/.FWTYPE.XXXXXX") || exit 1
+        if printf 'nftables\n' > "$fwtype_tmp" && chmod 644 "$fwtype_tmp" &&
+           mv -f "$fwtype_tmp" "$FWTYPE_FILE"; then
+            FWTYPE=nftables
+            echo "Migrated the default firewall to nftables."
+        else
+            rm -f "$fwtype_tmp"
+            echo "Warning: не удалось перевести FWTYPE на nftables, используется iptables." >&2
+        fi
     fi
     echo "FWTYPE=$FWTYPE"
 else
@@ -110,6 +147,22 @@ echo "Using temp directory: $TEMP_DIR"
 echo "Copying files to temp directory..."
 cp -f "$CURRENT_HOME/Zapret_DPI_Manager/files/lists/"* "$TEMP_DIR/" 2>/dev/null || true
 cp -f "$CURRENT_HOME/Zapret_DPI_Manager/files/bin/"* "$TEMP_DIR/" 2>/dev/null || true
+
+# Обязательные BIN копируем явно: сбой массового cp из-за постороннего файла
+# не должен оставить nfqws без фейка.
+while IFS= read -r payload; do
+    [ -n "$payload" ] || continue
+    if [ -L "$payload" ] || [ ! -f "$payload" ] || [ ! -s "$payload" ] || [ ! -r "$payload" ]; then
+        echo "Error: недопустимый обязательный BIN: $payload; nfqws не запущен." >&2
+        rm -rf "$TEMP_DIR"
+        exit 1
+    fi
+    if ! cp -f -- "$payload" "$TEMP_DIR/$(basename "$payload")"; then
+        echo "Error: не удалось скопировать обязательный BIN: $payload" >&2
+        rm -rf "$TEMP_DIR"
+        exit 1
+    fi
+done <<< "$REQUIRED_PAYLOADS"
 
 # ОБЪЕДИНЯЕМ ОСНОВНЫЕ И USER-СПИСКИ В ОДИН ФАЙЛ
 # Это исключает зависимость от порядка повторяющихся --hostlist/--hostlist-exclude/--ipset-exclude.
@@ -174,18 +227,25 @@ if [ "$GAME_FILTER_MODE" != "tcp" ] && [ "$GAME_FILTER_MODE" != "udp" ] && [ "$G
 fi
 
 if [ -f "$GAME_FILTER_FILE" ]; then
-    echo "Game filter enabled file found. Using game ports range (mode: $GAME_FILTER_MODE)."
-    GAME_FILTER_TCP_PORTS="80,443,27000-27100,3074-3076"
-    GAME_FILTER_UDP_PORTS="3000-3010,5050-5060,27000-27100,3478-3481,3074-3076,4380,50000-50200,49152-52000"
-    if [ "$GAME_FILTER_MODE" = "tcp" ]; then
-        GAME_FILTER_TCP_VALUE="$GAME_FILTER_TCP_PORTS"
-        GAME_FILTER_UDP_VALUE="12"
-    elif [ "$GAME_FILTER_MODE" = "udp" ]; then
-        GAME_FILTER_TCP_VALUE="12"
-        GAME_FILTER_UDP_VALUE="$GAME_FILTER_UDP_PORTS"
+    echo "Game filter enabled (mode: $GAME_FILTER_MODE)."
+    GAME_FILTER_HELPER="$CURRENT_HOME/Zapret_DPI_Manager/core/game_filter_ports.py"
+    if [ -f "$GAME_FILTER_HELPER" ]; then
+        # Пользовательские порты (utils/gamefilter.ports.json) или 1024-65535.
+        if ! GAME_FILTER_VALUES=$(python3 -I "$GAME_FILTER_HELPER" "$CURRENT_HOME/Zapret_DPI_Manager"); then
+            echo "Error: некорректные порты GameFilter; nfqws не запущен." >&2
+            exit 1
+        fi
+        GAME_FILTER_TCP_VALUE="${GAME_FILTER_VALUES%%$'\n'*}"
+        GAME_FILTER_UDP_VALUE="${GAME_FILTER_VALUES#*$'\n'}"
     else
-        GAME_FILTER_TCP_VALUE="$GAME_FILTER_TCP_PORTS"
-        GAME_FILTER_UDP_VALUE="$GAME_FILTER_UDP_PORTS"
+        # Старый менеджер без helper: весь диапазон по выбранному режиму.
+        echo "Warning: game_filter_ports.py не найден — использую 1024-65535." >&2
+        if [ "$GAME_FILTER_MODE" != "udp" ]; then
+            GAME_FILTER_TCP_VALUE="1024-65535"
+        fi
+        if [ "$GAME_FILTER_MODE" != "tcp" ]; then
+            GAME_FILTER_UDP_VALUE="1024-65535"
+        fi
     fi
 else
     echo "Game filter enabled file not found. Using default value 12."
@@ -296,6 +356,9 @@ collect_args() {
     ARGS=""
     [ -f "$rules_file" ] || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
+        # CRLF и строки-комментарии — допустимый ввод, в nfqws они не идут.
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
         # ЗАМЕНЯЕМ ПУТИ НА ВРЕМЕННЫЕ
         line="${line//\{list_general\}/$TEMP_DIR/list-general_merged.txt}"
         line="${line//\{list_exclude\}/$TEMP_DIR/list-exclude_merged.txt}"
@@ -327,6 +390,9 @@ collect_args() {
         line="${line//\{tlssochi\}/$TEMP_DIR/tls_clienthello_sochi_park.bin}"
         line="${line//\{quic4pda\}/$TEMP_DIR/quic_initial_4pda_to.bin}"
         line="${line//\{dbankcloud\}/$TEMP_DIR/quic_initial_dbankcloud_ru.bin}"
+        # ACTIVE_*.bin — «активные» фейки Flowseal (раньше подставлялся {dbankcloud}).
+        line="${line//\{ACTIVE_DISCORD_UDP\}/$TEMP_DIR/ACTIVE_DISCORD_UDP.bin}"
+        line="${line//\{ACTIVE_GAME_UDP\}/$TEMP_DIR/ACTIVE_GAME_UDP.bin}"
         line="${line//\{quic5ka\}/$TEMP_DIR/quic_initial_5ka_ru.bin}"
         line="${line//\{quicrutube\}/$TEMP_DIR/quic_initial_rutube_ru.bin}"
         line="${line//\{quicsteam\}/$TEMP_DIR/quic_initial_steamcommunity_com.bin}"
@@ -404,6 +470,22 @@ else
     echo "Config: правила взяты из $CONFIG_FILE"
 fi
 
+# Постоянные IPSet-списки: nfqws перечитывает их сам, поэтому изменение
+# диапазонов в интерфейсе не требует перезапуска службы.
+IPSET_MANAGER_DIR="$CURRENT_HOME/Zapret_DPI_Manager"
+if [ -f "$IPSET_MANAGER_DIR/core/ipset_runtime.py" ]; then
+    if ! IPSET_RUNTIME_DIR=$(python3 -I "$IPSET_MANAGER_DIR/core/ipset_runtime.py" "$IPSET_MANAGER_DIR"); then
+        echo "Error: не удалось подготовить IPSet-списки; nfqws не запущен." >&2
+        rm -rf "$TEMP_DIR"
+        exit 1
+    fi
+    ARGS="${ARGS//$TEMP_DIR\/ipset-all_merged.txt/$IPSET_RUNTIME_DIR/ipset-all_merged.txt}"
+    ARGS="${ARGS//$TEMP_DIR\/ipset-exclude_merged.txt/$IPSET_RUNTIME_DIR/ipset-exclude_merged.txt}"
+    echo "IPSet: постоянные списки в $IPSET_RUNTIME_DIR"
+else
+    echo "Warning: core/ipset_runtime.py не найден — IPSet обновляется только перезапуском." >&2
+fi
+
 # Профили WARP для внешнего трафика туннеля: nfqws применяет первый совпавший
 # профиль, поэтому они идут ПЕРЕД правилами пользователя.
 if [ "$WARP_ENABLED" = "1" ] && [ "$WARP_HELP" = "1" ] && [ -f "$WARP_RULES_FILE" ]; then
@@ -437,13 +519,17 @@ else
     echo "Warning: $SYSCTL_KEY недоступен (модуль nf_conntrack не загружен?)"
 fi
 
-if [ "$FWTYPE" = "iptables" ]; then
-    TCP_PORTS=$(echo "$ARGS" | tr -s ' ' '\n' | grep '^--filter-tcp=' | sed 's/--filter-tcp=//' | paste -sd, | sed 's/-/:/g' || true)
-    UDP_PORTS=$(echo "$ARGS" | tr -s ' ' '\n' | grep '^--filter-udp=' | sed 's/--filter-udp=//' | paste -sd, | sed 's/-/:/g' || true)
-elif [ "$FWTYPE" = "nftables" ]; then
-    TCP_PORTS=$(echo "$ARGS" | tr -s ' ' '\n' | grep '^--filter-tcp=' | sed 's/--filter-tcp=//' | paste -sd, | sed 's/:/-/g' || true)
-    UDP_PORTS=$(echo "$ARGS" | tr -s ' ' '\n' | grep '^--filter-udp=' | sed 's/--filter-udp=//' | paste -sd, | sed 's/:/-/g' || true)
+# connbytes/ct packets требуют учёта пакетов в conntrack; на свежей загрузке
+# модуль может быть ещё не загружен.
+if ! sysctl -q net.netfilter.nf_conntrack_acct=1 2>/dev/null; then
+    if ! modprobe nf_conntrack 2>/dev/null || ! sysctl -q net.netfilter.nf_conntrack_acct=1; then
+        echo "Error: не удалось включить учёт пакетов conntrack; nfqws не запущен." >&2
+        exit 1
+    fi
 fi
+
+TCP_PORTS=$(echo "$ARGS" | tr -s ' ' '\n' | sed -n 's/^--filter-tcp=//p' | paste -sd, | sed 's/:/-/g' || true)
+UDP_PORTS=$(echo "$ARGS" | tr -s ' ' '\n' | sed -n 's/^--filter-udp=//p' | paste -sd, | sed 's/:/-/g' || true)
 
 # `--filter-tcp=*` / `--filter-udp=*` (варианты конструктора стратегий) означают
 # «все порты»: NFQUEUE-правило создаётся без ограничения порта. Раньше `*`
@@ -482,15 +568,6 @@ UDP_ALL_PORTS="$PORTS_ALL"
 TCP_PORTS=$(echo "$TCP_PORTS" | tr ',' '\n' | sort -u | tr '\n' ',' | sed 's/,$//')
 UDP_PORTS=$(echo "$UDP_PORTS" | tr ',' '\n' | sort -u | tr '\n' ',' | sed 's/,$//')
 
-# Преобразуем диапазоны обратно в нужный формат
-if [ "$FWTYPE" = "iptables" ]; then
-    TCP_PORTS=$(echo "$TCP_PORTS" | sed 's/-/:/g')
-    UDP_PORTS=$(echo "$UDP_PORTS" | sed 's/-/:/g')
-elif [ "$FWTYPE" = "nftables" ]; then
-    TCP_PORTS=$(echo "$TCP_PORTS" | sed 's/:/-/g')
-    UDP_PORTS=$(echo "$UDP_PORTS" | sed 's/:/-/g')
-fi
-
 TCP_PORTS_LABEL="${TCP_PORTS:-нет}"
 UDP_PORTS_LABEL="${UDP_PORTS:-нет}"
 if [ "$TCP_ALL_PORTS" = "1" ]; then
@@ -503,149 +580,31 @@ fi
 echo "Configuring $FWTYPE for TCP ports: $TCP_PORTS_LABEL"
 echo "Configuring $FWTYPE for UDP ports: $UDP_PORTS_LABEL"
 
-if [ "$FWTYPE" = "iptables" ]; then
-    # Своя цепочка ZAPRET: не стираем чужие правила Docker/libvirt/VPN/firewalld.
-    for tool in iptables ip6tables; do
-        "$tool" -t mangle -N ZAPRET 2>/dev/null || true
-        "$tool" -t mangle -F ZAPRET
-        "$tool" -t mangle -D PREROUTING -j ZAPRET 2>/dev/null || true
-        "$tool" -t mangle -D POSTROUTING -j ZAPRET 2>/dev/null || true
-        "$tool" -t mangle -I PREROUTING -j ZAPRET
-        "$tool" -t mangle -I POSTROUTING -j ZAPRET
-    done
-elif [ "$FWTYPE" = "nftables" ]; then
-    # Повторный запуск не должен падать на существующей таблице/цепочках.
-    nft add table inet zapret 2>/dev/null || true
-    nft flush table inet zapret 2>/dev/null || true
-    nft add chain inet zapret prerouting { type filter hook prerouting priority mangle \; } 2>/dev/null || true
-    nft add chain inet zapret postrouting { type filter hook postrouting priority mangle \; } 2>/dev/null || true
-fi
-
-if [ "$FWTYPE" = "iptables" ]; then
-    # Исключение интерфейса туннеля: проверяем опытным путём, принимает ли
-    # iptables -o/-i в пользовательской цепочке (в PREROUTING/POSTROUTING).
-    WARP_OUT_FLAGS=""
-    WARP_IN_FLAGS=""
-    if [ -n "$WARP_IFACE" ]; then
-        iptables -t mangle -N ZAPRET_PROBE 2>/dev/null || true
-        if iptables -t mangle -A ZAPRET_PROBE -o "$WARP_IFACE" -j RETURN 2>/dev/null &&
-            iptables -t mangle -A ZAPRET_PROBE -i "$WARP_IFACE" -j RETURN 2>/dev/null; then
-            WARP_OUT_FLAGS="! -o $WARP_IFACE"
-            WARP_IN_FLAGS="! -i $WARP_IFACE"
-        else
-            echo "Warning: iptables не принимает -o/-i в цепочке ZAPRET — внутренний трафик туннеля не исключается." >&2
-        fi
-        iptables -t mangle -F ZAPRET_PROBE 2>/dev/null || true
-        iptables -t mangle -X ZAPRET_PROBE 2>/dev/null || true
-    fi
-
-    add_ipt_rule() {
-        local proto=$1
-        local ports=$2
-        local qnum=$3
-        local extra_flags=$4
-        local out_flags=$5
-        local in_flags=$6
-        # Пустой ports — «все порты» (--filter-*=*): без multiport.
-        local dport_match=""
-        local sport_match=""
-        if [ -n "$ports" ]; then
-            dport_match="-m multiport --dports $ports"
-            sport_match="-m multiport --sports $ports"
-        fi
-
-        iptables -t mangle -I ZAPRET -p "$proto" $dport_match \
-            $out_flags $extra_flags -j NFQUEUE --queue-num "$qnum" --queue-bypass
-        iptables -t mangle -I ZAPRET -p "$proto" $sport_match \
-            $in_flags $extra_flags -j NFQUEUE --queue-num "$qnum" --queue-bypass
-        ip6tables -t mangle -I ZAPRET -p "$proto" $dport_match \
-            $out_flags $extra_flags -j NFQUEUE --queue-num "$qnum" --queue-bypass
-        ip6tables -t mangle -I ZAPRET -p "$proto" $sport_match \
-            $in_flags $extra_flags -j NFQUEUE --queue-num "$qnum" --queue-bypass
-    }
-
-    if [ -n "$TCP_PORTS" ] || [ "$TCP_ALL_PORTS" = "1" ]; then
-        add_ipt_rule "tcp" "$TCP_PORTS" "200" "-m connbytes --connbytes-dir=original --connbytes-mode=packets --connbytes 1:12" "$WARP_OUT_FLAGS" "$WARP_IN_FLAGS"
-    fi
-    if [ -n "$UDP_PORTS" ] || [ "$UDP_ALL_PORTS" = "1" ]; then
-        add_ipt_rule "udp" "$UDP_PORTS" "200" "-m connbytes --connbytes-dir=original --connbytes-mode=packets --connbytes 1:12" "$WARP_OUT_FLAGS" "$WARP_IN_FLAGS"
-    fi
-
-    if [ -n "$TCP_PORTS" ] || [ "$TCP_ALL_PORTS" = "1" ]; then
-        add_ipt_rule "tcp" "$TCP_PORTS" "200" "-m connbytes --connbytes-dir=reply --connbytes-mode=packets --connbytes 1:6" "$WARP_OUT_FLAGS" "$WARP_IN_FLAGS"
-    fi
-    if [ -n "$UDP_PORTS" ] || [ "$UDP_ALL_PORTS" = "1" ]; then
-        add_ipt_rule "udp" "$UDP_PORTS" "200" "-m connbytes --connbytes-dir=reply --connbytes-mode=packets --connbytes 1:6" "$WARP_OUT_FLAGS" "$WARP_IN_FLAGS"
-    fi
-
-    # Endpoint'ы туннеля вне NFQUEUE (лечение выключено): правила вставляются
-    # последними, поэтому оказываются в начале цепочки — до правил NFQUEUE.
-    if [ "$WARP_ENABLED" = "1" ] && [ "$WARP_HELP" = "0" ]; then
-        if [ -n "$WARP_EP_V4" ]; then
-            for ip in ${WARP_EP_V4//,/ }; do
-                iptables -t mangle -I ZAPRET 1 -d "$ip" -j RETURN
-                iptables -t mangle -I ZAPRET 1 -s "$ip" -j RETURN
-            done
-        fi
-        if [ -n "$WARP_EP_V6" ]; then
-            for ip in ${WARP_EP_V6//,/ }; do
-                ip6tables -t mangle -I ZAPRET 1 -d "$ip" -j RETURN
-                ip6tables -t mangle -I ZAPRET 1 -s "$ip" -j RETURN
-            done
-        fi
-        if [ -n "$WARP_EP_V4$WARP_EP_V6" ]; then
-            echo "WARP: endpoint'ы туннеля исключены из NFQUEUE (v4: ${WARP_EP_V4:-нет}, v6: ${WARP_EP_V6:-нет})"
-        fi
-    fi
-
-elif [ "$FWTYPE" = "nftables" ]; then
-
-    # Endpoint'ы туннеля вне NFQUEUE (лечение выключено): правила добавляются
-    # первыми, то есть раньше правил NFQUEUE ниже.
-    if [ "$WARP_ENABLED" = "1" ] && [ "$WARP_HELP" = "0" ]; then
-        if [ -n "$WARP_EP_V4" ]; then
-            nft add rule inet zapret postrouting ip daddr { $WARP_EP_V4 } return
-            nft add rule inet zapret prerouting ip saddr { $WARP_EP_V4 } return
-        fi
-        if [ -n "$WARP_EP_V6" ]; then
-            nft add rule inet zapret postrouting ip6 daddr { $WARP_EP_V6 } return
-            nft add rule inet zapret prerouting ip6 saddr { $WARP_EP_V6 } return
-        fi
-        echo "WARP: endpoint'ы туннеля исключены из NFQUEUE (v4: ${WARP_EP_V4:-нет}, v6: ${WARP_EP_V6:-нет})"
-    fi
-
-    if [ "$TCP_ALL_PORTS" = "1" ]; then
-        nft add rule inet zapret postrouting tcp $WARP_IFACE_NFT_OUT ct original packets 1-12 queue num 200 bypass
-        nft add rule inet zapret prerouting tcp $WARP_IFACE_NFT_IN ct reply packets 1-6 queue num 200 bypass
-    elif [ -n "$TCP_PORTS" ]; then
-        nft add rule inet zapret postrouting tcp dport { $TCP_PORTS } $WARP_IFACE_NFT_OUT ct original packets 1-12 queue num 200 bypass
-        nft add rule inet zapret prerouting tcp sport { $TCP_PORTS } $WARP_IFACE_NFT_IN ct reply packets 1-6 queue num 200 bypass
-    fi
-
-    if [ "$UDP_ALL_PORTS" = "1" ]; then
-        nft add rule inet zapret postrouting udp $WARP_IFACE_NFT_OUT ct original packets 1-12 queue num 200 bypass
-        nft add rule inet zapret prerouting udp $WARP_IFACE_NFT_IN ct reply packets 1-6 queue num 200 bypass
-    elif [ -n "$UDP_PORTS" ]; then
-        nft add rule inet zapret postrouting udp dport { $UDP_PORTS } $WARP_IFACE_NFT_OUT ct original packets 1-12 queue num 200 bypass
-        nft add rule inet zapret prerouting udp sport { $UDP_PORTS } $WARP_IFACE_NFT_IN ct reply packets 1-6 queue num 200 bypass
-    fi
+# Единый helper правил: zapret/system/firewall.sh (собственные цепочки,
+# исключения WARP, проверка портов). Переменные WARP передаются ему явно.
+export ZAPRET_WARP_ENABLED="$WARP_ENABLED"
+export ZAPRET_WARP_HELP="$WARP_HELP"
+export ZAPRET_WARP_IFACE="$WARP_IFACE"
+export ZAPRET_WARP_EP_V4="$WARP_EP_V4"
+export ZAPRET_WARP_EP_V6="$WARP_EP_V6"
+# shellcheck source=/dev/null
+source "$(dirname "${BASH_SOURCE[0]}")/firewall.sh" || exit 1
+# После смены nftables↔iptables старые правила другого бэкенда не должны висеть.
+zapret_fw_cleanup_other || true
+if ! zapret_fw_apply "$TCP_PORTS" "$UDP_PORTS" "$TCP_ALL_PORTS" "$UDP_ALL_PORTS"; then
+    echo "ERROR: не удалось создать правила $FWTYPE; nfqws не запущен." >&2
+    zapret_fw_cleanup || true
+    exit 1
 fi
 
 # ПРОВЕРЯЕМ, ЧТО ПРАВИЛА NFQUEUE РЕАЛЬНО СОЗДАНЫ
-if [ "$FWTYPE" = "iptables" ]; then
-    if ! iptables -t mangle -S ZAPRET 2>/dev/null | grep -q -- '-j NFQUEUE'; then
-        echo "ERROR: правила NFQUEUE не созданы (iptables)" >&2
-        echo "ERROR: порты TCP: $TCP_PORTS_LABEL, UDP: $UDP_PORTS_LABEL; стратегия: ${ARGS_SOURCE:-config.txt}" >&2
-        exit 1
-    fi
-elif [ "$FWTYPE" = "nftables" ]; then
-    # nft печатает правило как «queue flags bypass to 200», а не «queue num 200».
-    if ! nft list chain inet zapret prerouting 2>/dev/null | grep -qE 'queue.*to 200'; then
-        echo "ERROR: правила NFQUEUE не созданы (nftables)" >&2
-        echo "ERROR: порты TCP: $TCP_PORTS_LABEL, UDP: $UDP_PORTS_LABEL; стратегия: ${ARGS_SOURCE:-config.txt}" >&2
+if ! zapret_fw_verify; then
+    echo "ERROR: правила NFQUEUE не созданы ($FWTYPE)" >&2
+    echo "ERROR: порты TCP: $TCP_PORTS_LABEL, UDP: $UDP_PORTS_LABEL; стратегия: ${ARGS_SOURCE:-config.txt}" >&2
+    if [ "$FWTYPE" = "nftables" ]; then
         echo "ERROR: проверьте, что nftables установлен и модуль nf_conntrack загружен (nft list table inet zapret)." >&2
-        exit 1
     fi
+    exit 1
 fi
 
 # ЗАПУСКАЕМ NFQWS С ВРЕМЕННЫМИ ФАЙЛАМИ
@@ -667,6 +626,7 @@ if ps -p $NFQWS_PID > /dev/null; then
 else
     echo "ERROR: nfqws failed to start!"
     echo "Check above for errors"
+    zapret_fw_cleanup || true
     rm -rf "$TEMP_DIR"
     exit 1
 fi

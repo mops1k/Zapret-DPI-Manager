@@ -127,14 +127,20 @@ echo nftables > "$SANDBOX/opt/zapret/FWTYPE"
 # --- копия стартера с путями песочницы ------------------------------------
 
 make_starter_copy() {
-    # $1 — значение FWTYPE в /opt/zapret/FWTYPE песочницы
+    # $1 — значение FWTYPE в /opt/zapret/FWTYPE песочницы.
+    # FWTYPE.user обязателен: без него стартер считает iptables старым
+    # умолчанием и мигрирует на nftables.
     echo "$1" > "$SANDBOX/opt/zapret/FWTYPE"
+    echo "$1" > "$SANDBOX/opt/zapret/FWTYPE.user"
     sed -e "s|/opt/zapret|$SANDBOX/opt/zapret|g" \
         -e "s|/etc/passwd|$SANDBOX/passwd|g" \
         -e "s|/run/zapret|$SANDBOX/run/zapret|g" \
         -e "s|/run/warp|$SANDBOX/run/warp|g" \
         -e "s|if \[ \"\$EUID\" -ne 0 \]; then|if false; then|" \
         "$STARTER" > "$SANDBOX/starter.sh"
+    # Правила вынесены в общий helper — копируем его рядом со стартером.
+    sed -e "s|/run/zapret|$SANDBOX/run/zapret|g" \
+        "$REPO_ROOT/zapret/system/firewall.sh" > "$SANDBOX/firewall.sh"
 }
 
 # --- песочница с «установленным» менеджером -------------------------------
@@ -148,6 +154,12 @@ prepare_sandbox() {
         "$SANDBOX/state" "$SANDBOX/run/zapret"
     cp "$REPO_ROOT"/files/lists/* "$SANDBOX/home/deck/Zapret_DPI_Manager/files/lists/"
     cp "$REPO_ROOT"/files/bin/* "$SANDBOX/home/deck/Zapret_DPI_Manager/files/bin/"
+    # Модули, которые стартер вызывает напрямую (python3 -I).
+    mkdir -p "$SANDBOX/home/deck/Zapret_DPI_Manager/core"
+    cp "$REPO_ROOT"/core/strategy_payloads.py \
+       "$REPO_ROOT"/core/game_filter_ports.py \
+       "$REPO_ROOT"/core/ipset_runtime.py \
+       "$SANDBOX/home/deck/Zapret_DPI_Manager/core/"
     : > "$SANDBOX/home/deck/Zapret_DPI_Manager/config.txt"
     printf 'deck:x:1000:1000:deck:%s:/bin/bash\n' "$SANDBOX/home/deck" > "$SANDBOX/passwd"
 }
@@ -207,7 +219,7 @@ if [ "$RC" -ne 0 ]; then
 else
     fail "стартер завершился успешно, хотя правил нет"
 fi
-if echo "$OUT" | grep -q "файл стратегии по умолчанию не найден"; then
+if echo "$OUT" | grep -qE "файл стратегии по умолчанию не найден|нет ни config.txt, ни стратегии по умолчанию"; then
     pass "сообщение объясняет причину и путь"
 else
     fail "нет внятного сообщения о пропавшей стратегии: $(echo "$OUT" | tail -n 2 | tr '\n' ' ')"

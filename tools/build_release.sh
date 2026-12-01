@@ -97,3 +97,36 @@ for archive in "${MANAGER_ARCHIVE}" "${UPDATER_ARCHIVE}"; do
     done
 done
 echo "проверка состава WARP: файлы на месте в обоих архивах"
+
+# Манифест поставки (core/runtime_resources.py): обязательные файлы должны
+# существовать в дереве. Список тот же, что у проверки целостности в приложении.
+python3 - "$REPO_ROOT" <<'PY_END'
+import os
+import sys
+
+root = sys.argv[1]
+sys.path.insert(0, root)
+from core.runtime_resources import REQUIRED_APP_FILES  # noqa: E402
+
+missing = [name for name in REQUIRED_APP_FILES if not os.path.isfile(os.path.join(root, name))]
+if missing:
+    print("ошибка: нет обязательных файлов манифеста: " + ", ".join(missing), file=sys.stderr)
+    sys.exit(1)
+print(f"манифест поставки: {len(REQUIRED_APP_FILES)} обязательных файлов на месте")
+PY_END
+
+for archive in "${MANAGER_ARCHIVE}" "${UPDATER_ARCHIVE}"; do
+    listing="$(tar tzf "${archive}")"
+    for required in ./zapret/system/firewall.sh ./core/runtime_resources.py ./core/strategy_payloads.py \
+                    ./core/ipset_runtime.py ./core/game_filter_ports.py ./core/firewall_settings.py; do
+        if ! grep -qx -- "${required}" <<<"${listing}"; then
+            echo "ошибка: в $(basename "${archive}") нет ${required}" >&2
+            exit 1
+        fi
+    done
+    if [ "${archive}" = "${MANAGER_ARCHIVE}" ] && ! grep -qx -- "./config.txt" <<<"${listing}"; then
+        echo "ошибка: в $(basename "${archive}") нет ./config.txt" >&2
+        exit 1
+    fi
+done
+echo "проверка состава по манифесту: новые модули в обоих архивах"

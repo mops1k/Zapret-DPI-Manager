@@ -1,6 +1,6 @@
 #!/bin/bash
 
-set -e
+set -e -o pipefail
 
 # === УНИВЕРСАЛЬНЫЕ ПЕРЕМЕННЫЕ ===
 # При запуске через sudo whoami даёт root; используем SUDO_USER для реального пользователя
@@ -16,6 +16,44 @@ SUDO_PASSWORD=""
 BACKUP_CREATED=false
 BACKUP_DIR=""
 REBOOT_REQUIRED=false
+INSTALL_VERSION=""
+RELEASE_BASE_DEFAULT="https://github.com/mops1k/Zapret-DPI-Manager/releases/latest/download"
+
+# --version 2.17.0 — установить конкретный релиз; без него — последний.
+# --help — показать справку. Неизвестный аргумент — ошибка, а не «поставим последний».
+parse_install_arguments() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --version)
+                if [ "$#" -lt 2 ] || ! [[ "$2" =~ ^v?[0-9]+(\.[0-9]+)+$ ]]; then
+                    echo "Укажите версию релиза: --version 2.17.0" >&2
+                    return 1
+                fi
+                INSTALL_VERSION="${2#v}"
+                shift 2
+                ;;
+            -h|--help)
+                echo "Использование: bash install_zapret.sh [--version 2.17.0]"
+                echo "Без --version устанавливается последний релиз."
+                exit 0
+                ;;
+            *)
+                echo "Неизвестный параметр: $1" >&2
+                return 1
+                ;;
+        esac
+    done
+}
+
+release_base_url() {
+    if [ -n "$INSTALL_VERSION" ]; then
+        printf 'https://github.com/mops1k/Zapret-DPI-Manager/releases/download/v%s\n' "$INSTALL_VERSION"
+    else
+        printf '%s\n' "$RELEASE_BASE_DEFAULT"
+    fi
+}
+
+parse_install_arguments "$@"
 
 # Юнит zapret: /etc — запись на immutable-/usr (Bazzite, Silverblue и т.д.)
 ZAPRET_SYSTEMD_UNIT_DIR="/etc/systemd/system"
@@ -247,7 +285,7 @@ PYSIDE6_VENDOR_READY=false
 PYSIDE6_VENDOR_DIR=""
 
 vendor_bundle_url() {
-    printf '%s\n' "${ZAPRET_VENDOR_URL:-https://github.com/mops1k/Zapret-DPI-Manager/releases/latest/download/$VENDOR_BUNDLE_ASSET}"
+    printf '%s\n' "${ZAPRET_VENDOR_URL:-$(release_base_url)/$VENDOR_BUNDLE_ASSET}"
 }
 
 # Скачивает URL в файл: curl, при его отсутствии — wget.
@@ -1225,7 +1263,7 @@ set -o pipefail
 
     echo "20"
     echo "# Скачивание Zapret DPI Manager..."
-    ARCHIVE_URL="https://github.com/mops1k/Zapret-DPI-Manager/releases/latest/download/Zapret_DPI_Manager.tar.gz"
+    ARCHIVE_URL="$(release_base_url)/Zapret_DPI_Manager.tar.gz"
     ARCHIVE_PATH="$TEMP_DIR/Zapret_DPI_Manager.tar.gz"
 
     if ! wget -q -O "$ARCHIVE_PATH" "$ARCHIVE_URL"; then
@@ -1259,6 +1297,15 @@ set -o pipefail
     chown -R "$CURRENT_USER:$CURRENT_USER" "$TARGET_DIR"
     echo "Файлы распакованы в: $TARGET_DIR"
 
+    # Проверка пакета: без ядра и QML-интерфейса установка бессмысленна.
+    for required in main.py core/manager_config.py qml/main.qml qmlui/backend.py zapret/system/starter.sh; do
+        if [ ! -f "$TARGET_DIR/$required" ]; then
+            echo "Пакет неполный: нет $required" >&2
+            exit 1
+        fi
+    done
+    echo "Пакет проверен: ядро, QML и скрипты службы на месте"
+
     if [ "${PYSIDE6_VENDOR_READY:-false}" = true ] && [ -n "${PYSIDE6_VENDOR_DIR:-}" ] && [ -d "$PYSIDE6_VENDOR_DIR" ]; then
         echo "45"
         echo "# Установка поставляемого PySide6 (vendor-бандл)..."
@@ -1280,17 +1327,28 @@ set -o pipefail
     SYSTEM_SRC_DIR="$TARGET_DIR/zapret/system"
     if [ -d "$SYSTEM_SRC_DIR" ]; then
         run_sudo mkdir -p /opt/zapret
+        # Явный выбор фаервола (FWTYPE.user) — настройка пользователя, а не
+        # пакета: сохраняем до копирования и возвращаем после.
+        FW_SAVED_USER="$TEMP_DIR/FWTYPE.user.saved"
+        if run_sudo test -f /opt/zapret/FWTYPE.user 2>/dev/null; then
+            run_sudo cp /opt/zapret/FWTYPE.user "$FW_SAVED_USER" 2>/dev/null || true
+        fi
         if ! run_sudo cp -r "$SYSTEM_SRC_DIR/"* /opt/zapret/; then
             echo "Ошибка копирования системных файлов в /opt/zapret" >&2
             exit 1
         fi
-        # Единый источник истины для FWTYPE: nft, если доступен, иначе iptables.
-        if command -v nft >/dev/null 2>&1; then
+        # Выбор пользователя важнее умолчания; для чистой установки —
+        # nftables, если доступен nft, иначе iptables.
+        if [ -f "$FW_SAVED_USER" ]; then
+            run_sudo cp "$FW_SAVED_USER" /opt/zapret/FWTYPE.user
+            run_sudo cp "$FW_SAVED_USER" /opt/zapret/FWTYPE
+            echo "Сохранён прежний выбор фаервола: $(tr -d ' \t\r\n' < "$FW_SAVED_USER")"
+        elif command -v nft >/dev/null 2>&1; then
             run_sudo bash -c 'printf "nftables\n" > /opt/zapret/FWTYPE'
         else
             run_sudo bash -c 'printf "iptables\n" > /opt/zapret/FWTYPE'
         fi
-        for required in FWTYPE starter.sh stopper.sh; do
+        for required in FWTYPE starter.sh stopper.sh firewall.sh; do
             if [ ! -f "/opt/zapret/$required" ]; then
                 echo "Не найден обязательный файл службы: /opt/zapret/$required" >&2
                 exit 1
