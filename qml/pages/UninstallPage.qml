@@ -104,7 +104,7 @@ Item {
                 width: parent.width
                 text: "• служба zapret.service и движок nfqws (каталог /opt/zapret)\n"
                     + "• каталог менеджера ~/Zapret_DPI_Manager: стратегии, списки, настройки\n"
-                    + "• подсистема WARP и прокси Telegram (TG WS Proxy)\n"
+                    + "• подсистема WARP\n"
                     + "• ярлык в меню приложений и сохранённый пароль sudo\n"
                     + "• пакеты-зависимости, которые поставил менеджер"
                 color: Theme.colors.on_surface

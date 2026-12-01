@@ -29,7 +29,7 @@ done
 # Пути внутри ~/Zapret_DPI_Manager (в том же виде, что в релизах: с префиксом ./).
 # ./warp — скрипты и юнит подсистемы WARP (usque): само приложение устанавливает
 # их в /opt/warp, поэтому каталог обязан попадать в оба архива.
-PACKAGE_PATHS=(./main.py ./core ./qml ./qmlui ./files ./ico ./utils ./zapret ./warp ./tgws ./config.txt)
+PACKAGE_PATHS=(./main.py ./core ./qml ./qmlui ./files ./ico ./utils ./zapret ./warp ./config.txt)
 
 # Пользовательские файлы, которые обновление не должно затирать.
 USER_FILES=(

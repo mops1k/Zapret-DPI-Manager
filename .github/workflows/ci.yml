@@ -28,7 +28,7 @@ jobs:
           pip install ruff PySide6
 
       - name: Python syntax
-        run: python -m compileall -q core qmlui tools tgws main.py
+        run: python -m compileall -q core qmlui tools main.py
 
       - name: Shell syntax
         run: |
@@ -73,8 +73,6 @@ jobs:
       - name: sudo password policy (fake sudo, offline)
         run: python tools/check_sudo_password.py
 
-      - name: TG WS Proxy engine (offline end-to-end)
-        run: python tools/check_tgws.py
 
       - name: Lint (ruff)
-        run: ruff check core qmlui tools tgws main.py
+        run: ruff check core qmlui tools main.py
