@@ -1,12 +1,13 @@
-"""Обновление движка nfqws из ImMALWARE/zapret-linux-easy.
+"""Обновление движка nfqws до v72.13 (поставка апстрима, закреплённый коммит).
 
-Источник — готовые статические сборки bol-van (репозиторий ImMALWARE кладёт
-их в bins/<arch>/nfqws). Скачивается бинарник для текущей архитектуры, он
-проверяется запуском `--version` (бинарник не должен требовать root), затем
-заменяются /opt/zapret/nfqws и локальная копия zapret/bins/<arch>/nfqws.
+Источник — сборки bol-van v72.13 из закреплённого коммита апстрима
+mashakulina (1121932). Скачанный бинарник сверяется с PINNED_SHA: подмена
+источника или подложенный файл не пройдут. Затем проверяется запуском
+`--version` (бинарник не должен требовать root) и заменяются
+/opt/zapret/nfqws и локальная копия zapret/bins/<arch>/nfqws.
 Служба перезапускается только если была активна.
 
-Проверка версии: nfqws печатает строку вида «github version v72.12 (hash)».
+Проверка версии: nfqws печатает строку вида «github version v72.13 (hash)».
 """
 
 from __future__ import annotations
@@ -27,7 +28,17 @@ from core.github_fetch import FetchError, fetch_to_file
 from core.service_manager import ServiceManager
 from core.sudo_helper import run_sudo, sudo_available
 
-BASE_URL = "https://raw.githubusercontent.com/ImMALWARE/zapret-linux-easy/main/bins"
+BASE_URL = ("https://raw.githubusercontent.com/mashakulina/Zapret-DPI-for-Steam-Deck"
+            "/1121932/zapret/bins")
+
+# Закреплённые sha256 сборок v72.13 (код bol-van 87e0586 = тег v72.13).
+# Смена версии — только вместе с этими значениями и пересборкой/проверкой.
+PINNED_SHA = {
+    "x86": "24519298173a96935508d8f60263c62a6ad5f0a0a7d7e9702fd612e52355e7d1",
+    "x86_64": "f34615964d7321650197cd69d3f7cbfdaabe8118b5a0d57c6e41dccdff658999",
+    "arm": "a6281e65fdd74f1d72be2b6b86c4b8c068c275fd3ae35abe520921fb551d3058",
+    "arm64": "75fc3d6352eb9ebf510dfa470797c5ea079c475755ae3c0a79b1e9aaaf0c37a6",
+}
 
 # os.uname().machine -> каталог в источнике.
 ARCH_MAP = {
@@ -156,6 +167,12 @@ class NfqwsUpdater:
                 return report
             report["new_version"] = new_version
             new_sha = _sha256(candidate)
+            pinned = PINNED_SHA.get(self.arch)
+            if pinned and new_sha != pinned:
+                report["errors"].append(
+                    "скачанный nfqws не совпадает с закреплённым sha256"
+                )
+                return report
 
             if new_sha and old_sha == new_sha and not force:
                 report["up_to_date"] = True
