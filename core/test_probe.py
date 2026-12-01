@@ -18,6 +18,7 @@ import asyncio
 import json as _json
 import shlex
 import time
+from pathlib import Path
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
@@ -40,6 +41,24 @@ USER_AGENT = (
 )
 
 #: Причины сбоя (строки — чтобы без потерь писать в JSON отчёта).
+#: Интерфейс WARP и файл состояния: в full-туннеле IPv4 к YouTube часто
+#: таймаутится, а IPv6 работает — жёсткий `-4` даёт ложные «провалы».
+WARP_IFACE = "warp0"
+
+
+def _warp_active() -> bool:
+    """Признак включённого WARP (полный туннель)."""
+    if not Path(f"/sys/class/net/{WARP_IFACE}").exists():
+        return False
+    try:
+        text = (Path.home() / "Zapret_DPI_Manager" / "utils" / "warp.txt").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return False
+    return any(line.strip().replace(" ", "") == "enabled=1" for line in text.splitlines())
+
+
 REASON_OK = "ok"
 REASON_DNS = "dns"
 REASON_TIMEOUT = "timeout"
@@ -124,6 +143,7 @@ def build_argv(
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
     max_bytes: int = DEFAULT_MAX_BYTES,
     extra_args: Optional[Sequence[str]] = None,
+    ip_family: str = "ipv4",
 ) -> List[str]:
     """Собирает аргументы curl для проверки с чтением тела.
 
@@ -138,7 +158,6 @@ def build_argv(
         "-o",
         "/dev/null",
         "-k",
-        "-4",
         "--connect-timeout",
         f"{connect_timeout:g}",
         "--max-time",
@@ -148,6 +167,10 @@ def build_argv(
         "-w",
         "%{http_code}::%{time_starttransfer}::%{time_total}::%{size_download}::%{speed_download}",
     ]
+    if ip_family == "ipv4":
+        argv.append("-4")
+    elif ip_family == "ipv6":
+        argv.append("-6")
     if method.upper() == "HEAD":
         argv.append("-I")
     elif max_bytes > 0:
@@ -227,11 +250,18 @@ async def probe(
     expected_codes: Optional[Sequence[int]] = None,
     extra_args: Optional[Sequence[str]] = None,
     doh_fallback: bool = True,
+    ip_family: str | None = None,
 ) -> ProbeResult:
-    """Проверяет URL с чтением тела; возвращает результат с причиной сбоя."""
+    """Проверяет URL с чтением тела; возвращает результат с причиной сбоя.
+
+    ``ip_family``: "ipv4" (по умолчанию), "ipv6" или "any". При активном WARP
+    форсировать IPv4 нельзя: в full-туннеле IPv4 к YouTube таймаутится, а
+    браузер идёт по IPv6 — тестер показывал ложные «YouTube не работает».
+    """
     # Ожидаемые коды приходят из EXPECTED_HTTP_CODES строками — приводим к int,
     # иначе сравнение с int-кодом curl всегда ложно (ложные «провалы»).
     codes = frozenset(int(code) for code in expected_codes) if expected_codes else DEFAULT_SUCCESS_CODES
+    family = ip_family or ("any" if _warp_active() else "ipv4")
     argv = build_argv(
         url,
         method=method,
@@ -239,6 +269,7 @@ async def probe(
         connect_timeout=connect_timeout,
         max_bytes=max_bytes,
         extra_args=extra_args,
+        ip_family=family,
     )
     result = ProbeResult(url=url, method=method.upper())
     try:
@@ -273,6 +304,27 @@ async def probe(
     if process.returncode != 0:
         result.reason = _classify(process.returncode, err)
         result.detail = _describe(result.reason, code, result.size, err)
+        # Сетевой сбой на IPv4: пробуем «любой» стек (IPv6 может работать,
+        # особенно в WARP). DNS/refused/reset покрывает DoH-ветка ниже.
+        if (
+            family == "ipv4"
+            and not extra_args
+            and result.reason in (REASON_TIMEOUT, REASON_REFUSED, REASON_RESET)
+        ):
+            retry = await probe(
+                url,
+                method=method,
+                timeout=timeout,
+                connect_timeout=connect_timeout,
+                max_bytes=max_bytes,
+                expected_codes=expected_codes,
+                extra_args=None,
+                doh_fallback=doh_fallback,
+                ip_family="any",
+            )
+            if retry.success:
+                retry.detail = (retry.detail or "") + " (IPv4 не ответил, сработал IPv6)"
+                return retry
         # DNS-блокировка: системный резолвер отдал отказ, браузер в такой сети
         # идёт через DoH. Повторяем запрос на IP из DoH, сохраняя SNI.
         # Таймаут тоже повод: системный DNS мог вернуть подменённый IP,
@@ -432,8 +484,10 @@ async def probe_video(
     import json as _json
 
     payload = _json.dumps({"videoId": video_id, "context": PLAYER_CLIENT})
+    family = "any" if _warp_active() else "ipv4"
     argv = [
-        "curl", "-sS", "-L", "-k", "-4",
+        "curl", "-sS", "-L", "-k",
+        *(["-4"] if family == "ipv4" else []),
         "--connect-timeout", "1.5", "--max-time", f"{timeout:g}",
         "-A", PLAYER_UA,
         "-H", "Content-Type: application/json",
