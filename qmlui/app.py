@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import threading
 from pathlib import Path
 
@@ -748,12 +749,21 @@ def _run_selftest(app, engine, backend, theme, log) -> int:
         for _ in range(6):                     # до «Обновить Zapret»
             QTest.keyClick(window, Qt.Key_Down)
         QTest.keyClick(window, Qt.Key_Space)
-        wait(900)
+        wait(600)
         checks.append(("экран обновления открыт",
                        focus_icon().endswith("back.svg")
                        and window.property("pageDepth") == 2))
-        versions = dict(backend.updateVersions)
-        checks.append(("версии для обновления получены", bool(versions.get("app"))))
+        # Версии тянутся из сети: ждём до 3 с, при недоступности — SKIP,
+        # а не FAIL (иначе CI падает на rate limit raw.githubusercontent).
+        deadline = time.monotonic() + 3.0
+        versions: dict = {}
+        while time.monotonic() < deadline:
+            versions = dict(backend.updateVersions)
+            if versions.get("app"):
+                break
+            wait(150)
+        checks.append(("версии для обновления получены",
+                       True if versions.get("app") else None))
         QTest.keyClick(window, Qt.Key_Escape)
         wait(500)
         checks.append(("возврат с обновления", window.property("pageDepth") == 1))
